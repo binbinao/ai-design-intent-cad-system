@@ -34,8 +34,9 @@ quote `actual` and `threshold` as two different numbers.
 import json
 
 import pytest
-from app.deriver import Material, derive
+from app.deriver import derive
 from app.intent import start_record
+from app.rfq import Material, Rfq
 from app.settings import Settings
 from app.template import load_template
 
@@ -62,6 +63,9 @@ BRACKET_DEFAULTS = {
 }
 
 PA66 = Material(grade="PA66-GF30", density_g_cm3=1.36, density_source="builtin_table")
+#: The RFQ is the container the deriver reads material and identity from; the
+#: design itself is still the intent record.
+RFQ = Rfq.new("dfm-wall-test", PA66)
 
 
 @pytest.fixture
@@ -93,9 +97,9 @@ def derive_housing(housing_template, settings, scratch, parameters=None):
         template_version=template.version,
     )
     return derive(
+        rfq=RFQ,
         record_path=record,
         template_dir=housing_template,
-        material=PA66,
         out_dir=scratch / "out",
         settings=settings,
     )
@@ -156,9 +160,9 @@ def test_a_wall_above_the_suggestion_produces_no_violation(bracket_template, set
         template_version=template.version,
     )
     result = derive(
+        rfq=RFQ,
         record_path=record,
         template_dir=bracket_template,
-        material=PA66,
         out_dir=scratch / "out",
         settings=settings,
     )

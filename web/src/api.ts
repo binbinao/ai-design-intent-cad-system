@@ -6,6 +6,7 @@
  */
 
 import type { Failure, Violation } from "./previewState";
+import type { RfqRaw } from "./rfqView";
 
 export type ParameterSpec = {
   name: string;
@@ -133,6 +134,61 @@ export async function changeParameters(
     body: JSON.stringify({ changes, source_channel: "direct_edit" }),
   });
   return readJson<Revision>(response);
+}
+
+export async function createRfq(
+  templateId: string,
+  customer: { name: string; contact?: string; note?: string },
+): Promise<RfqRaw> {
+  const response = await fetch("/api/rfqs", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ template_id: templateId, customer }),
+  });
+  return readJson<RfqRaw>(response);
+}
+
+export async function fetchRfq(rfqId: string): Promise<RfqRaw> {
+  return readJson<RfqRaw>(await fetch(`/api/rfqs/${rfqId}`));
+}
+
+export async function editCustomer(
+  rfqId: string,
+  fields: { name?: string; contact?: string; note?: string },
+): Promise<RfqRaw> {
+  const response = await fetch(`/api/rfqs/${rfqId}/customer`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(fields),
+  });
+  return readJson<RfqRaw>(response);
+}
+
+export async function addUnmetRequirement(
+  rfqId: string,
+  entry: { text: string; reason?: string },
+): Promise<RfqRaw> {
+  const response = await fetch(`/api/rfqs/${rfqId}/unmet-requirements`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: entry.text, reason: entry.reason ?? "" }),
+  });
+  return readJson<RfqRaw>(response);
+}
+
+/** Attaching a second design is refused by the server (ADR-0025); this surfaces it. */
+export async function attachIntentRecord(rfqId: string, recordId: string): Promise<RfqRaw> {
+  const response = await fetch(`/api/rfqs/${rfqId}/intent-record`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ record_id: recordId }),
+  });
+  return readJson<RfqRaw>(response);
+}
+
+export async function fetchRevision(recordIdOrUrl: string): Promise<Revision> {
+  const url = recordIdOrUrl.startsWith("/") ? recordIdOrUrl : `/api/records/${recordIdOrUrl}`;
+  return readJson<Revision>(await fetch(url));
 }
 
 export async function fetchChanges(recordId: string): Promise<ChangeLine[]> {

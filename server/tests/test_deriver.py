@@ -1,7 +1,7 @@
 """Seam A: the deriver entry point.
 
-Input:  an intent record (JSON Lines) plus a replay target, a template folder and
-        a material with its density.
+Input:  an RFQ (whose material and unmet requirements travel with the design)
+        plus an intent record, a replay target and a template folder.
 Output: GLB, STEP, a simplified BOM, DFM violations — and the provenance that
         makes the record reproducible.
 
@@ -15,8 +15,9 @@ import json
 
 import pytest
 
-from app.deriver import Material, derive
+from app.deriver import derive
 from app.intent import append_change, read_changes, start_record
+from app.rfq import Material, Rfq
 from app.settings import Settings
 from app.template import load_template
 
@@ -57,9 +58,9 @@ def test_derive_default_bracket_produces_geometry_bom_and_no_violations(
     )
 
     result = derive(
+        rfq=Rfq.new("derive-test-0001", PLA_Grade),
         record_path=record,
         template_dir=bracket_template,
-        material=PLA_Grade,
         out_dir=scratch / "out",
         settings=settings,
     )
