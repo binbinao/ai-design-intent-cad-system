@@ -137,3 +137,8 @@ not. `length`, `width`, `height`, `wall_thickness`, `draft_angle` and
 | One log line per change, with channel, time, engine and template version | `intent.py`, `main.py` |
 | Replay is deterministic | `test_derivation_flow.py` |
 | Frontend has no geometry maths | `viewer.ts` only loads and frames |
+| Wall thickness below the suggestion is reported with actual value and threshold | `dfm.py` `check_wall_thickness`, `test_dfm_wall_thickness.py` |
+| A wall violation is highlighted in the preview and matches a list row | `deriver.py` `_paint_highlights`, `dfmPresentation.ts` |
+| A wall violation never withholds the model (ADR-0007) | `test_dfm_wall_thickness.py`, `test_dfm_api.py` |
+| Geometry-tier check's latency is visible | `geometryCheck()` in `dfmPresentation.ts` |
+| `inspect.thickness`'s `min` semantics | `docs/research/thickness-min-semantics.md` |
