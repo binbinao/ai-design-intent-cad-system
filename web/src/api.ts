@@ -73,10 +73,27 @@ export type Revision = Applied & {
   violations: Violation[];
   dfm: DfmReport;
   engine_version: string;
+  /**
+   * Present only when the geometry shown is older than these parameters.
+   *
+   * A record-tier change (the draft angle, ADR-0011) is answered without a
+   * rebuild, so the model, its weight and its wall verdict belong to an earlier
+   * revision.  The panel has to be able to say which, rather than presenting a
+   * stale model as current — that is the failure ADR-0013 rules out.
+   */
+  geometry_pending?: GeometryPending | null;
   /** Present only on a milestone's response. */
   milestone?: { label: string };
   /** Present only when this revision was reached by adopting a suggestion. */
   conflict?: Conflict | null;
+};
+
+/** A build the shown revision is reusing, and why nothing was rebuilt. */
+export type GeometryPending = {
+  /** The revision whose geometry is on screen. */
+  revision: number;
+  /** One sentence, assembled by the server, naming the parameter that changed. */
+  note: string;
 };
 
 export type HistoryEntry = {

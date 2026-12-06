@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app import intent, nlmap, parameters
+from app import dfm, intent, nlmap, parameters, record_tier
 from app import materials as materials_module
 from app.deriver import derive, derive_entry, derive_parameters, material_for
 from app.errors import DerivationFailure, ErrorKind
@@ -372,7 +372,7 @@ def create_app() -> FastAPI:
         entries = intent.read_changes(paths.intent_file)
         entry = entries[-1]
         template = load_template(_template_dir(settings, entry.template_id))
-        derivation = _derive_entry(settings, paths, template, entry)
+        derivation = _derive_head(settings, paths, template, entry, entries)
         return _record_payload(
             paths, derivation, template, entry.sequence, entries=entries
         )
@@ -431,8 +431,17 @@ def create_app() -> FastAPI:
             changed=changes,
             source=channel,
         )
-        derivation = _derive_entry(
-            settings, paths, template, entry, material=rfq_document.material
+        # The record tier's whole point (ADR-0011) is that some verdicts need no
+        # geometry.  When this change is one of those, the answer is assembled
+        # from the record and the template alone — no engine, no new GLB — and
+        # the numbers that belong to the older build travel with it, labelled.
+        derivation = _settle(
+            settings,
+            paths,
+            template,
+            entry,
+            [*entries, entry],
+            material=rfq_document.material,
         )
         entry = _with_quality(entry, derivation)
         intent.append_entry(paths.intent_file, entry)
@@ -486,8 +495,13 @@ def create_app() -> FastAPI:
                 "parameter": next(iter(changes)),
             },
         )
-        derivation = _derive_entry(
-            settings, paths, template, entry, material=rfq_document.material
+        derivation = _settle(
+            settings,
+            paths,
+            template,
+            entry,
+            [*entries, entry],
+            material=rfq_document.material,
         )
         entry = _with_quality(entry, derivation)
         intent.append_entry(paths.intent_file, entry)
@@ -573,8 +587,13 @@ def create_app() -> FastAPI:
             source=intent.SOURCE_NL,
             nl_request={"sentence": sentence},
         )
-        derivation = _derive_entry(
-            settings, paths, template, entry, material=rfq_document.material
+        derivation = _settle(
+            settings,
+            paths,
+            template,
+            entry,
+            [*entries, entry],
+            material=rfq_document.material,
         )
         entry = _with_quality(entry, derivation)
         intent.append_entry(paths.intent_file, entry)
@@ -611,12 +630,15 @@ def create_app() -> FastAPI:
         template = load_template(_template_dir(settings, entry.template_id))
         # A past position is weighed with the density its own line recorded
         # (ADR-0018), so the mass on screen matches the mass in the log — even
-        # after the RFQ has moved on to another material.
-        derivation = _derive_entry(
+        # after the RFQ has moved on to another material.  A line that never
+        # built also reads without building, for the same reason it was written
+        # without one.
+        derivation = _settle(
             settings,
             paths,
             template,
             entry,
+            entries,
             material=material_for(
                 entry, _store(settings).rfq(paths), latest_sequence=entries[-1].sequence
             ),
@@ -774,7 +796,16 @@ def create_app() -> FastAPI:
     def export(record_id: str, kind: str):
         settings = get_settings()
         paths = _store(settings).get(record_id)
-        revision = intent.replay(paths.intent_file).sequence
+        entries = intent.read_changes(paths.intent_file)
+        # The newest *built* revision, not the head: a record-tier change appends
+        # a line without producing geometry (ADR-0011), and "the latest export"
+        # is still the model that exists.
+        revision = _newest_built_sequence(paths, entries)
+        if revision is None:
+            raise DerivationFailure(
+                kind=ErrorKind.CORRUPT_RECORD,
+                message=f"这条记录还没有可导出的 {kind.upper()}:几何从未建成",
+            )
         if kind == "glb":
             path = paths.glb_for(revision)
         elif kind == "step":
@@ -893,13 +924,101 @@ def _derive_entry(
     )
 
 
+def _settle(
+    settings: Settings,
+    paths: RecordPaths,
+    template: Template,
+    entry: intent.ChangeEntry,
+    entries: list[intent.ChangeEntry],
+    *,
+    material: Material | None = None,
+) -> Any:
+    """Settle one line: carry the existing geometry, or build a new one.
+
+    The choice is the whole of ADR-0011 made operational.  A change whose entire
+    effect is judged from parameters (`record_tier.is_record_tier_only`) gets its
+    answer without the engine — that is what makes the violation appear in the
+    same round trip as the edit.  Everything else still builds, exactly as before.
+
+    "Carry" is only allowed when the geometry it borrows is *known*: that line's
+    build has to be on disk and it has to have recorded the geometry-tier
+    verdict.  A record written before that field existed therefore rebuilds once
+    and then takes the fast path forever after — the alternative would be
+    reporting "no violations" for a wall nobody measured (ADR-0014).
+    """
+    if not record_tier.is_record_tier_only(entry.changed):
+        return _derive_entry(settings, paths, template, entry, material=material)
+
+    owner = _newest_built_entry(paths, entries)
+    if owner is not None and record_tier.has_recorded_verdict(owner):
+        document = _store(settings).rfq(paths)
+        return record_tier.carried(
+            entry=entry,
+            template=template,
+            owner=owner,
+            material=material or document.material,
+            out_dir=paths.derived_dir,
+        )
+
+    return _derive_entry(settings, paths, template, entry, material=material)
+
+
+def _derive_head(
+    settings: Settings,
+    paths: RecordPaths,
+    template: Template,
+    entry: intent.ChangeEntry,
+    entries: list[intent.ChangeEntry],
+) -> Any:
+    """Read the head the same way it was written: carry if it was carried.
+
+    Reading an already-settled line must not build, or the fast path would only
+    last until the next page load.  `_settle` makes that decision on the change
+    set, so the head is handed through it with the material this RFQ quotes —
+    which for the head is the RFQ's own material (ADR-0024).
+    """
+    document = _store(settings).rfq(paths)
+    return _settle(
+        settings, paths, template, entry, entries, material=document.material
+    )
+
+
+def _newest_built_entry(
+    paths: RecordPaths, entries: list[intent.ChangeEntry]
+) -> intent.ChangeEntry | None:
+    """The newest line whose geometry is on disk, or None when nothing was built.
+
+    Read from the derived folder rather than from the lines, because whether a
+    line's geometry exists is a fact about files, not about metadata — and a chain
+    of carried lines has to resolve to the one real build at its end.
+    """
+    for item in reversed(entries):
+        if paths.glb_for(item.sequence).is_file():
+            return item
+    return None
+
+
 def _with_quality(entry: intent.ChangeEntry, derivation: Any) -> intent.ChangeEntry:
     """The same line, with the quality attributes its derivation produced.
 
     This happens *before* the append, so the file is written once and never
     reopened — the property the whole log depends on.
+
+    A line whose geometry was carried rather than built says so in the same
+    place, because that is where a reader looks: `measured_at` names the build
+    its numbers are, and `stale_because` says in a sentence why they are not this
+    line's own.  A derived line carries neither key, so "measured" stays the
+    unmarked default.
     """
-    return replace(entry, quality=derivation.quality())
+    quality = derivation.quality()
+    pending = derivation.extra.get("pending_geometry")
+    if pending is not None:
+        quality = {
+            **quality,
+            dfm.QUALITY_MEASURED_AT: pending["revision"],
+            dfm.QUALITY_STALE_BECAUSE: pending["note"],
+        }
+    return replace(entry, quality=quality)
 
 
 def _customer_from(fields: CustomerFields) -> Customer:
@@ -972,6 +1091,10 @@ def _rfq_payload(paths: RecordPaths, document: Rfq) -> dict[str, Any]:
     """
     entry = intent.replay(paths.intent_file)
     changes = intent.read_changes(paths.intent_file)
+    # The head may be a line that was never built (ADR-0011's record tier), so the
+    # preview URL has to name the newest geometry that actually exists.  Naming
+    # `glb_for(head)` would hand the browser a file nobody wrote.
+    built = _newest_built_sequence(paths, changes) or entry.sequence
     return {
         "rfq_id": paths.record_id,
         "created_at": document.created_at,
@@ -987,13 +1110,28 @@ def _rfq_payload(paths: RecordPaths, document: Rfq) -> dict[str, Any]:
             "read_url": f"/api/records/{paths.record_id}",
             "glb_url": (
                 f"/api/records/{paths.record_id}/preview/"
-                f"{paths.glb_for(entry.sequence).name}"
+                f"{paths.glb_for(built).name}"
             ),
             "step_url": f"/api/records/{paths.record_id}/export/step",
             "template": {"id": entry.template_id, "version": entry.template_version},
             "parameters": entry.parameters,
         },
     }
+
+
+def _newest_built_sequence(
+    paths: RecordPaths, entries: list[intent.ChangeEntry]
+) -> int | None:
+    """The newest revision whose GLB is on disk, or None when nothing has been built.
+
+    Read from the derived folder rather than from the lines, because a line's
+    `quality` does not have to say whether its geometry was built — the file
+    either exists or it does not.
+    """
+    for entry in reversed(entries):
+        if paths.glb_for(entry.sequence).is_file():
+            return entry.sequence
+    return None
 
 
 def _record_payload(
@@ -1017,10 +1155,14 @@ def _record_payload(
         "volume_mm3": round(derivation.volume_mm3, 2),
         "bom": derivation.bom.as_dict(),
         "violations": [violation.as_dict() for violation in derivation.violations],
-        # The geometry-tier evidence travels with the violations it produced, so
-        # the UI can explain "198 of 396 points are thin" without a second trip
-        # or a second rebuild.
+        # What the geometry-tier evidence travels with, so the UI can explain
+        # "198 of 396 points are thin" without a second trip or a second rebuild.
         "dfm": derivation.extra.get("dfm", {}),
+        # Present only when the numbers above belong to an earlier build: the
+        # geometry on screen is older than the parameters, and the UI has to be
+        # able to say so instead of letting a stale model read as current
+        # (ADR-0011's record tier is *why* nothing was rebuilt).
+        "geometry_pending": derivation.extra.get("pending_geometry"),
         "engine_version": derivation.engine_version,
     }
 

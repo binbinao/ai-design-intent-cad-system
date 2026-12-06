@@ -104,6 +104,16 @@ import {
   type PreviewState,
 } from "./previewState";
 import { draftFloor, familyChoices, isSwitch } from "./familyPicker";
+import {
+  dfmSummary,
+  geometryAge,
+  isInherited,
+  keepsModelWhilePending,
+  previewStatus,
+  recordTierNotice,
+  rowHint,
+  type GeometryAge,
+} from "./recordTierView";
 import { fromServer, summarise, type RfqReadModel } from "./rfqView";
 import { createViewer, type Viewer } from "./viewer";
 
@@ -210,6 +220,7 @@ root.innerHTML = `
     <section class="panel dfm" aria-label="DFM 检查">
       <h2>DFM 检查</h2>
       <p id="dfm-summary" class="hint" aria-live="polite"></p>
+      <p id="dfm-record-tier" class="hint dfm-record-tier" aria-live="polite" hidden></p>
       <p id="dfm-fixes" class="hint dfm-fix-summary" aria-live="polite"></p>
       <p id="dfm-check" class="check-status"></p>
       <ul id="violations" class="violations"></ul>
@@ -259,7 +270,7 @@ const overlayEl = must<HTMLDivElement>("#preview-overlay");
 const measurementsEl = must<HTMLDListElement>("#measurements");
 const violationsEl = must<HTMLUListElement>("#violations");
 const dfmSummaryEl = must<HTMLParagraphElement>("#dfm-summary");
-const dfmFixesEl = must<HTMLParagraphElement>("#dfm-fixes");
+const dfmRecordTierEl = must<HTMLParagraphElement>("#dfm-record-tier");const dfmFixesEl = must<HTMLParagraphElement>("#dfm-fixes");
 const dfmCheckEl = must<HTMLParagraphElement>("#dfm-check");
 const changesEl = must<HTMLOListElement>("#changes");
 const logHintEl = must<HTMLParagraphElement>("#log-hint");
@@ -857,12 +868,16 @@ function renderPreview(): void {
       overlayEl.append(detail);
     }
   } else if (preview.status === "ready") {
-    // A replayed position must not read as "the latest": the same number in the
-    // same place would let a user mistake history for the current design.
-    previewStatusEl.textContent = isViewingHistory(history)
-      ? `正在查看第 ${preview.revision} 条之后的状态(非最新)`
-      : `已更新到第 ${preview.revision} 版`;
-    previewStatusEl.dataset.tone = isViewingHistory(history) ? "history" : "ready";
+    // A replayed position must not read as "the latest", and a revision whose
+    // geometry was carried must not read as "updated" — the same number in the
+    // same place would let a user mistake old geometry for a new one.
+    const status = previewStatus(
+      preview.revision,
+      geometryAge(latest ?? { geometry_pending: null }),
+      isViewingHistory(history),
+    );
+    previewStatusEl.textContent = status.text;
+    previewStatusEl.dataset.tone = status.tone;
     overlayEl.hidden = true;
   } else {
     previewStatusEl.textContent = "尚未推导";
@@ -932,8 +947,7 @@ function renderParameters(): void {
  * the template's own word for it, what it means, the value the record holds, the
  * legal range, and — when it was not accepted — why.
  */
-function parameterRow(row: Row): HTMLElement {
-  const wrap = document.createElement("div");
+function parameterRow(row: Row): HTMLElement {  const wrap = document.createElement("div");
   wrap.className = "parameter";
 
   const head = document.createElement("div");
@@ -1028,6 +1042,19 @@ function parameterRow(row: Row): HTMLElement {
     // server's refusal do), so it is never repeated here.
     refusal.textContent = row.refusal.message;
     wrap.append(refusal);
+  }
+
+  // A record-tier verdict belongs on the row it is about: the acceptance
+  // criterion is that the user sees it beside the parameter they just changed,
+  // without going looking for a check to run.  It is a note, not a refusal —
+  // the value was accepted, it is just below this family's suggested floor.
+  const hint = latest ? rowHint(row.name, latest.violations) : null;
+  if (hint !== null) {
+    const note = document.createElement("p");
+    note.className = "parameter-dfm";
+    note.setAttribute("aria-live", "polite");
+    note.textContent = hint;
+    wrap.append(note);
   }
 
   return wrap;
@@ -1224,6 +1251,13 @@ function renderViolations(current: Revision): void {
   violationsEl.innerHTML = "";
   selectedViolation = null;
 
+  // Where the model on screen came from.  A record-tier change (the draft angle,
+  // ADR-0011) is answered without a rebuild, so the geometry — and therefore the
+  // wall verdict — is older than the parameters beside it.  Saying which revision
+  // the model is keeps a stale-but-labelled answer honest, which is the promise
+  // ADR-0013 makes; silently presenting it as current would break it.
+  const age = geometryAge(current);
+
   // Which family's rules produced this verdict, and what that family's draft
   // floor was.  Without it a user switching families cannot tell that a
   // different number was applied — the list would simply look different for no
@@ -1235,19 +1269,29 @@ function renderViolations(current: Revision): void {
       ? family
       : `${family} · 拔模下限 ${floor}°(本族模板声明)`;
 
+  // Two lines, because they answer two different questions: the summary is about
+  // the parameters, the notice is about the model not having moved.
+  dfmSummaryEl.textContent = `${basis}:${dfmSummary(current.violations, age)}`;
+  const notice = recordTierNotice(age);
+  dfmRecordTierEl.hidden = notice === null;
+  dfmRecordTierEl.textContent = notice ?? "";
+
   if (current.violations.length === 0) {
     // Wording is deliberate (ADR-0021): these are design boundaries being
     // respected, not a passing grade.
-    dfmSummaryEl.textContent = `${basis}:没有参数低于建议值。`;
+    // The group line belongs to the violations that just went away, so it is
+    // cleared here: leaving "1 条低于建议值" beside an empty list is the same
+    // stale-claim failure as leaving an old model up.
+    dfmFixesEl.textContent = "";
+    dfmFixesEl.hidden = true;
     const emptyItem = document.createElement("li");
     emptyItem.className = "violation none";
-    emptyItem.textContent = "壁厚与拔模角都在本族建议范围内。";
+    emptyItem.textContent = age.carried
+      ? "拔模角按记录判定在范围内;壁厚结论来自上一版实测。"
+      : "壁厚与拔模角都在本族建议范围内。";
     violationsEl.append(emptyItem);
     return;
   }
-
-  dfmSummaryEl.textContent =
-    `${basis}:本设计有 ${current.violations.length} 处参数低于建议值,位置与改法见下。`;
 
   // The fixes as a group: whether the advice is actionable at all.
   const fixLine = fixSummary(
@@ -1261,7 +1305,7 @@ function renderViolations(current: Revision): void {
   // `violationRows` shadows nothing here, but naming the result `rows` would
   // collide with the panel's own row builder, so the two stay distinct.
   for (const row of violationRows(current.violations)) {
-    violationsEl.append(violationItem(row));
+    violationsEl.append(violationItem(row, age));
   }
 }
 
@@ -1271,11 +1315,18 @@ function renderViolations(current: Revision): void {
  * A row with no patch (the draft rule judges a parameter) is still rendered, but
  * not made clickable: a button that highlights nothing teaches the user that
  * clicking is pointless.
+ *
+ * A row whose verdict belongs to an older build says so, because a thin wall
+ * measured at revision 2 is not a statement about the draft angle just typed at
+ * revision 3 — and only the label can tell the two apart.
  */
-function violationItem(row: ViolationRow): HTMLLIElement {
+function violationItem(row: ViolationRow, age: GeometryAge): HTMLLIElement {
   const item = document.createElement("li");
   item.className = "violation";
   item.dataset.violationId = row.id;
+
+  const inherited = isInherited(row.rule, age);
+  if (inherited) item.dataset.inherited = "true";
 
   const head = document.createElement("button");
   head.type = "button";
@@ -1284,7 +1335,9 @@ function violationItem(row: ViolationRow): HTMLLIElement {
 
   const detail = document.createElement("span");
   detail.className = "violation-detail";
-  detail.textContent = row.detail;
+  detail.textContent = inherited
+    ? `${row.detail}(这条结论来自第 ${age.measuredAt} 版的模型,本次改动没有重建)`
+    : row.detail;
 
   const where = document.createElement("code");
   where.textContent = row.location;
@@ -1438,7 +1491,22 @@ async function sendEdit(name: string, value: string): Promise<void> {
   }
 
   panel = sending(panel);
-  setPreview(startLoading(preview, panel.pending));
+
+  // A draft-only change is answered from the record, so the model stays exactly
+  // as it is — blanking it would flicker the preview and suggest a rebuild that
+  // is not going to happen (ADR-0011's record tier is the whole reason).  Any
+  // other change is about to replace the geometry, so the old model must come
+  // down rather than sit there looking current (ADR-0013).
+  const stays = keepsModelWhilePending(preview, {
+    names: Object.keys(request.changes),
+    lastBuiltUrl: latest?.glb_url ?? null,
+  });
+  if (!stays) {
+    setPreview(startLoading(preview, panel.pending));
+  } else {
+    previewStatusEl.textContent = "按记录判定中…";
+    previewStatusEl.dataset.tone = "loading";
+  }
   renderParameters();
 
   try {

@@ -209,6 +209,8 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 .status[data-tone="loading"] { color: var(--accent); }
 .status[data-tone="ready"] { color: var(--accent); }
 .status[data-tone="history"] { color: var(--warn); }
+/* The geometry did not move; the parameters were judged from the record. */
+.status[data-tone="carried"] { color: var(--warn); }
 .status[data-tone="error"] { color: var(--error); }
 
 .canvas-wrap {
@@ -410,6 +412,38 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 }
 .check-status[data-phase="done"] { color: #7dc08a; }
 .check-status[data-phase="failed"] { color: var(--error); }
+
+/* -- record tier (#9: 拔模检查即时反馈) ----------------------------------- */
+
+/* The line that says the model on screen is older than the numbers beside it.
+   Distinct from an error: nothing is wrong, the design is just answered in two
+   tiers (ADR-0011), and only one of them needed the geometry. */
+.dfm-record-tier {
+  margin: -2px 0 10px;
+  padding: 6px 9px;
+  border-left: 2px solid var(--warn);
+  color: var(--muted);
+}
+.dfm-record-tier[hidden] { display: none; }
+
+/* An inherited row is a verdict about the model, not about the parameter just
+   typed; the dashed edge is the visual half of that distinction. */
+.violation[data-inherited="true"] {
+  border-style: dashed;
+  opacity: 0.92;
+}
+.violation[data-inherited="true"] .violation-detail::before {
+  content: "沿用上一版实测 · ";
+  color: var(--warn);
+}
+
+/* The record-tier note on the parameter row itself: the value was accepted, it is
+   just below this family's suggested floor.  Amber, never the refusal's red. */
+.parameter-dfm {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--warn);
+}
 
 /* -- conflict notice (#6: 双通道冲突提示) --------------------------------- */
 
