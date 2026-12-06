@@ -18,7 +18,9 @@ solidcraft 是 0.x,官方明言命令 schema 与 CAD 结果不跨 release 锁定
 | 命令面 | `test_engine_command_surface.py` | 命令总数、ID 集合、enabled/disabled 划分变了 |
 | 关键命令参数声明 | `test_engine_key_command_schema.py` | 我们依赖的命令参数文本变了或命令没了 |
 
-关键命令清单(`tests/contract/engine_contract/snapshot_writer.py` 的 `KEY_COMMANDS`):`generator.insert`、`generator.check`、`generator.parse`、`inspect.thickness`、`inspect.measure`、`inspect.draft`、`solid.draft`、`solid.shell`、`plastic.boss`、`model.faces`、`file.export`、`parameters.change`、`component.set_link_parameters`。
+关键命令清单(`tests/contract/engine_contract/snapshot_writer.py` 的 `KEY_COMMANDS`):`generator.insert`、`generator.check`、`generator.parse`、`inspect.thickness`、`inspect.measure`、`inspect.parameter_variants`、`inspect.draft`、`solid.draft`、`solid.shell`、`plastic.boss`、`model.faces`、`file.export`、`parameters.change`、`component.set_link_parameters`。
+
+同一份清单在 `tests/contract/test_engine_key_command_schema.py` 的 `REQUIRED_COMMANDS` 里独立再写一遍(不 import),这样从快照里悄悄摘掉一条命令会让测试失败,而不是让覆盖面静默缩水。
 
 另外 `mcp_only_tools` 记下 `batch`、`body_topology`、`measure` 这三个只在 MCP 侧成立的名字。它们不是 CLI 命令 ID,快照把这个不对称固定住,免得将来某次改名静默打破推导器的命令映射。
 

@@ -17,6 +17,7 @@ KEY_COMMANDS = (
     "generator.parse",
     "inspect.thickness",
     "inspect.measure",
+    "inspect.parameter_variants",
     "inspect.draft",
     "solid.draft",
     "solid.shell",

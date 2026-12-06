@@ -13,8 +13,28 @@ import pytest
 
 from engine_contract.drift import key_command_drift, render_key_command_drift
 from engine_contract.snapshot import load_snapshot
-from engine_contract.snapshot_writer import KEY_COMMANDS
 from engine_contract.surface import fetch_command_catalog
+
+# Recorded by hand from the issue's acceptance criteria and the derivation path
+# the spec depends on. Deliberately *not* imported from `KEY_COMMANDS`, so that
+# dropping a command from the pinned set fails here instead of quietly shrinking
+# what the snapshot covers.
+REQUIRED_COMMANDS = (
+    "generator.insert",  # deterministic derivation entry point
+    "generator.check",  # template validation
+    "generator.parse",  # ordering code -> parameter field values
+    "inspect.thickness",  # geometry-tier wall-thickness DFM check
+    "inspect.measure",  # volume, mass, bbox, envelope
+    "inspect.parameter_variants",  # <=12 numeric variant comparison
+    "inspect.draft",  # pinned although it only reports view shading, not per-face values
+    "solid.draft",  # template geometry construction
+    "solid.shell",  # template geometry construction
+    "plastic.boss",  # template geometry construction
+    "model.faces",  # face names the templates reference
+    "file.export",  # STEP / GLB export
+    "parameters.change",  # parameter edits on non-linked designs
+    "component.set_link_parameters",  # parameter edits on inserted components
+)
 
 
 @pytest.fixture(scope="module")
@@ -28,7 +48,9 @@ def snapshot(repo_root: Path):
 
 
 def test_snapshot_covers_every_command_the_deriver_needs(snapshot) -> None:
-    missing = [command_id for command_id in KEY_COMMANDS if command_id not in snapshot.key_commands]
+    missing = [
+        command_id for command_id in REQUIRED_COMMANDS if command_id not in snapshot.key_commands
+    ]
     assert not missing, (
         f"the contract snapshot does not pin these commands the deriver depends on: {missing}"
     )
