@@ -12,3 +12,6 @@
 - 锁定精确版本(如 v0.56.0),升级 = 显式动作 + 契约测试通过才放行。
 - 每个意图记录记载所用引擎版本,保证设计可复现。
 - 官方明言 0.x 命令 schema 与 CAD 结果不跨 release 锁定,故命令契约以本地快照测试固定。
+- **锁定必须用 `SOLIDCRAFT_CLI` 环境变量指向二进制绝对路径**:Python 包内的 `locate_cli` 会接受 `PATH` 上「同一 minor 或更新」的 CLI,因此单靠 `pip install solidcraft==0.56.0` 不能保证实际引擎版本(2026-12-06 实测,见 `docs/research/solidcraft-operational-report.md`)。
+- **命令集随 minor 漂移已被实测到**:0.56.0 CLI 为 1078 个命令 ID,同日 release 的 0.55.0 web 构建为 1062 且缺 `inspect.thickness`。契约快照必须记录命令总数,作为版本漂移的哨兵。
+- 单进程严格「持有单个设计」(`new_tab` 报错),多方案对比只能走 `inspect.parameter_variants` / `check_parameters` / `config.activate`,不能靠两个并存文档。这从架构上印证了 ADR-0010 的「子进程 + 确定性推导器」形态。
