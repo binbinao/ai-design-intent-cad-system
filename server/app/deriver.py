@@ -101,6 +101,15 @@ class Derivation:
         Recorded at derivation time because a later reader cannot recover them:
         density lives on the RFQ and may change, mass is the number the customer
         asked about.
+
+        Two additions beyond those numbers, both needed by the record tier's fast
+        path (ticket #9):
+
+        * the ordering code, because a later line that does not rebuild still has
+          to be able to name the part a supplier would quote;
+        * the geometry-tier part of the DFM verdict, because a change that no
+          longer rebuilds cannot rediscover a thin wall — and reporting "no
+          violations" after such a change would read as a fix that never happened.
         """
         return {
             "volume_mm3": round(self.volume_mm3, 2),
@@ -109,6 +118,8 @@ class Derivation:
             "density_source": self.bom.density_source,
             "material_grade": self.bom.grade,
             "envelope_mm": [round(value, 2) for value in self.envelope_mm],
+            "order_code": self.code,
+            dfm.QUALITY_VIOLATIONS: dfm.geometry_violations(self.violations),
         }
 
 

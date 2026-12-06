@@ -167,6 +167,45 @@ def test_confirming_writes_one_line_on_the_natural_language_channel(client):
     assert log[-1]["nl_request"] == {"sentence": "把壁厚改成 3mm"}
 
 
+def test_a_draft_only_sentence_is_also_answered_from_the_record(client, monkeypatch):
+    """The NL channel writes the same record, so it gets the same two tiers.
+
+    A sentence that only moves the draft angle is a record-tier change however it
+    was phrased (ADR-0011/0019): confirming it must not start the engine, and the
+    violation it produces must be in the same response the user confirms.
+    """
+    from app import deriver
+
+    created = _create(client)
+    record_id = created["record_id"]
+    preview = _preview(client, record_id, "把拔模角改成 0.8 度")
+    assert preview["changes_map"] == {"draft_angle": "0.8 deg"}
+
+    class _MustNotBeConstructed:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("记录层的 NL 变更不应启动引擎")
+
+    original = deriver.EngineSession
+    monkeypatch.setattr(deriver, "EngineSession", _MustNotBeConstructed)
+    try:
+        response = _apply(
+            client, record_id, "把拔模角改成 0.8 度", preview["changes_map"]
+        )
+    finally:
+        monkeypatch.setattr(deriver, "EngineSession", original)
+
+    assert response.status_code == 200, response.text
+    updated = response.json()
+    assert updated["parameters"]["draft_angle"] == "0.8 deg"
+    assert updated["geometry_pending"] is not None
+    draft = [item for item in updated["violations"] if item["rule"] == "min_draft"]
+    assert draft and draft[0]["actual"] == 0.8
+
+    log = client.get(f"/api/records/{record_id}/changes").json()["changes"]
+    assert log[-1]["source_channel"] == "nl"
+    assert log[-1]["quality"]["measured_at"] == 1
+
+
 def test_cancelling_a_preview_leaves_no_trace(client, data_dir):
     created = _create(client)
     record_id = created["record_id"]

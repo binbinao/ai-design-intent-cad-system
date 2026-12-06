@@ -217,6 +217,16 @@ export type GeometryCheckStatus =
   | { phase: "failed"; label: string; violationCount: 0 };
 
 /**
+ * The DFM rules judged from the record rather than from the built body (ADR-0011).
+ *
+ * One copy, read by both views that need the distinction: this module must not
+ * count a draft verdict in a sentence about the wall check, and
+ * `recordTierView` must not mark a draft row as inherited.  Two copies would let
+ * a new record-tier rule be counted in one place and labelled in the other.
+ */
+export const RECORD_TIER_RULES: ReadonlySet<string> = new Set(["min_draft"]);
+
+/**
  * What to say about the geometry-tier check right now.
  *
  * The check cannot run before the body exists, so it shares the derivation's
@@ -238,7 +248,12 @@ export function geometryCheck(state: PreviewState): GeometryCheckStatus {
         violationCount: 0,
       };
     case "ready": {
-      const count = state.violations.length;
+      // Only the geometry tier's rows: this sentence names the wall check, so a
+      // draft verdict — answered from the record, with no geometry involved —
+      // would be another rule's answer wearing this rule's name.
+      const count = state.violations.filter(
+        (violation) => !RECORD_TIER_RULES.has(violation.rule),
+      ).length;
       return {
         phase: "done",
         label: count === 0 ? "壁厚检查通过" : `壁厚检查发现 ${count} 处低于建议值`,

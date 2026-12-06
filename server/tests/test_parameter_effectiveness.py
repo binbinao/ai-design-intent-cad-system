@@ -136,6 +136,21 @@ def _shape(revision: dict) -> tuple:
     )
 
 
+def _rebuild_knob(family: str) -> str:
+    """A parameter whose change is a geometry-tier one, so a build is forced.
+
+    Used only after a probe the record tier answered without one: the audit is
+    about the parameter's geometric effect, so the state has to be built before
+    it is compared.
+    """
+    return "cavity_length" if family == "housing" else "length"
+
+
+def _rebuild_value(family: str) -> str:
+    """A legal value of that knob, distinct from the family's default."""
+    return "110 mm" if family == "housing" else "140 mm"
+
+
 def _declared(client: TestClient, family: str) -> list[str]:
     template = client.get(f"/api/templates/{family}").json()
     return [spec["name"] for spec in template["parameters"]]
@@ -184,6 +199,13 @@ def test_each_live_parameter_changes_the_built_geometry(client, family):
 
     Fresh per parameter on purpose: two changes in sequence would let one
     parameter's effect mask another's absence.
+
+    A probe that the record tier answers without a rebuild (its change set is
+    judged from parameters alone — `draft_angle` is the only one, ADR-0011) is
+    followed by one edit that *does* rebuild, so the audit still measures the
+    parameter's geometric effect rather than the absence of one.  The question
+    here is "does this knob move the part", and a fast path that skips the build
+    must not be able to make the answer look like "no".
     """
     inert = set(INERT_BY_DESIGN) | set(KNOWN_TEMPLATE_DEFECTS.get(family, {}))
     failures: list[str] = []
@@ -193,13 +215,18 @@ def test_each_live_parameter_changes_the_built_geometry(client, family):
             continue
         opened = _opened(client, family)
         before = _shape(opened)
-        after = _shape(_edit(client, opened["record_id"], name, value))
+        updated = _edit(client, opened["record_id"], name, value)
+        if updated["geometry_pending"] is not None:
+            # Answered from the record.  Force a build of the same state through
+            # a dimension the geometry tier needs, so the effect is measured
+            # rather than assumed.
+            updated = _edit(client, opened["record_id"], _rebuild_knob(family), _rebuild_value(family))
+        after = _shape(updated)
 
         if after == before:
             failures.append(f"{family}.{name} {value}: 体积与包络都没变 {before}")
         else:
             # The record must agree with the panel about what was applied.
-            updated = _edit(client, opened["record_id"], name, value)
             assert updated["parameters"][name] == value
 
     assert failures == [], "以下参数不产生几何变化:" + "; ".join(failures)

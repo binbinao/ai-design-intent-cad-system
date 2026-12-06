@@ -98,8 +98,7 @@ describe("highlight selection", () => {
   });
 });
 
-describe("geometry-tier loading state", () => {
-  it("is idle before anything runs", () => {
+describe("geometry-tier loading state", () => {  it("is idle before anything runs", () => {
     expect(geometryCheck(empty()).phase).toBe("idle");
   });
 
@@ -139,6 +138,22 @@ describe("geometry-tier loading state", () => {
     // In flight, the verdict about the model on screen must not be shown.
     expect(geometryCheck(reloading).phase).toBe("running");
     expect(geometryCheck(reloading).violationCount).toBe(0);
+  });
+
+  it("does not count a record-tier violation as something the wall check found", () => {
+    // The label names the wall check, so counting a draft verdict in it would be
+    // attributing one rule's answer to another (ADR-0011 keeps the tiers apart).
+    const ready = succeeded(empty(), {
+      revision: 3,
+      glbUrl: "/api/records/r1/preview/2.glb",
+      envelopeMm: [105, 65, 37.5],
+      violations: [DRAFT],
+    });
+
+    const status = geometryCheck(ready);
+    expect(status.violationCount).toBe(0);
+    expect(status.label).toContain("通过");
+    expect(status.label).not.toContain("1 处");
   });
 
   it("reports the failure instead of claiming the check finished", () => {
