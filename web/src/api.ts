@@ -7,6 +7,7 @@
  */
 
 import type { ChangeLinePayload } from "./changeLog";
+import type { ConfirmBody, PreviewWire } from "./nlMapping";
 import type { Applied, Conflict, Template } from "./parameterPanel";
 import type { Failure, Violation } from "./previewState";
 import type { RfqRaw } from "./rfqView";
@@ -291,6 +292,49 @@ export async function addMilestone(recordId: string, label: string): Promise<Rev
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ label }),
     }),
+  );
+}
+
+// -- the NL entry point (ADR-0019) -----------------------------------------
+
+/**
+ * Interpret one sentence. Answers a *proposal*, not a change: nothing is written
+ * until `applyMapping` is called, which is what makes 「再窄一点」 safe to try.
+ *
+ * A refusal comes back as a 200 with `outcome: "rejected"` — the request was
+ * understood and handled, it just became no change, and calling that an error
+ * would make the normal case look like a fault.
+ */
+export async function previewMapping(
+  recordId: string,
+  sentence: string,
+): Promise<PreviewWire> {
+  const response = await fetch(`/api/records/${recordId}/nl/preview`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sentence }),
+  });
+  return readJson<PreviewWire>(response);
+}
+
+/**
+ * Confirm a proposal: the *changes the user read* are sent back verbatim.
+ *
+ * The server does not re-map the sentence — re-deriving would risk writing an
+ * interpretation nobody saw — so the body is the proposal itself plus the
+ * revision it was computed against (ADR-0008).
+ */
+export async function applyMapping(
+  recordId: string,
+  body: ConfirmBody,
+): Promise<Revision & { sentence: string; changes_map: Record<string, string> }> {
+  const response = await fetch(`/api/records/${recordId}/nl/apply`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return readJson<Revision & { sentence: string; changes_map: Record<string, string> }>(
+    response,
   );
 }
 

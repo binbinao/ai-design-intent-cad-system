@@ -23,6 +23,11 @@ class Settings:
     derive_timeout_seconds: float
     data_dir: Path
     repo_root: Path
+    #: Which NL mapper the entry point uses (ADR-0019). `rule` is the built-in
+    #: reader, `llm` requires a client to be injected.  Kept in settings rather
+    #: than read ad hoc so a test can name the mapper it exercises, and so the
+    #: choice is visible in one place instead of at the call site.
+    nl_mapper: str = "rule"
 
     @property
     def cli_path(self) -> Path:
@@ -88,6 +93,7 @@ class Settings:
             derive_timeout_seconds=timeout,
             data_dir=data_dir,
             repo_root=root,
+            nl_mapper=(env.get("NL_MAPPER") or "rule").strip() or "rule",
         )
 
     def assert_engine_version_matches(self) -> str:
