@@ -14,6 +14,7 @@ const rfq = (overrides: Partial<RfqReadModel> = {}): RfqReadModel => ({
   customer: { name: "上海某汽车零部件", contact: "张工", note: "" },
   material: { grade: "PA66-GF30", densityGCm3: 1.36, densitySource: "builtin_table" },
   unmetRequirements: [],
+  unmetRequirementsTitle: "本次未能满足的需求",
   intentRecord: { id: "a1b2c3d4e5f6", changeCount: 3, latestRevision: 3 },
   design: {
     readUrl: "/api/records/a1b2c3d4e5f6",
@@ -56,14 +57,28 @@ describe("RFQ view model", () => {
     const summary = summarise(
       rfq({
         unmetRequirements: [
-          { text: "这里要加个卡扣", reason: "模板没有卡扣参数", recordedAt: "2026-01-01T00:00:00Z" },
+          {
+            text: "这里要加个卡扣",
+            reason: "模板没有卡扣参数",
+            recordedAt: "2026-01-01T00:00:00Z",
+            reasonCode: "unmappable",
+            source: "nl",
+            templateId: "bracket",
+          },
         ],
       }),
     );
 
     expect(summary.unmetRequirements).toEqual([
-      { text: "这里要加个卡扣", reason: "模板没有卡扣参数" },
+      { text: "这里要加个卡扣", reason: "模板没有卡扣参数", source: "nl", templateId: "bracket" },
     ]);
+  });
+
+  it("uses the server's neutral heading for the field", () => {
+    // 「本次未能满足的需求」 is the wording ADR-0016 requires; a view that spelled
+    // it differently would turn a fact about this RFQ into a judgement about the
+    // person who asked (「用户提了错误要求」).
+    expect(summarise(rfq()).unmetRequirementsTitle).toBe("本次未能满足的需求");
   });
 
   it("refuses a second design with an explanation, not a bare error", () => {
@@ -93,8 +108,16 @@ describe("reading the server's RFQ payload", () => {
       customer: { name: "上海某汽车零部件", contact: "张工", note: "" },
       material: { grade: "PA66-GF30", density_g_cm3: 1.36, density_source: "builtin_table" },
       unmet_requirements: [
-        { text: "这里要加个卡扣", reason: "模板没有卡扣参数", recorded_at: "2026-01-02T00:00:00Z" },
+        {
+          text: "这里要加个卡扣",
+          reason: "模板没有卡扣参数",
+          recorded_at: "2026-01-02T00:00:00Z",
+          reason_code: "unmappable",
+          source: "nl",
+          template_id: "bracket",
+        },
       ],
+      unmet_requirements_title: "本次未能满足的需求",
       intent_record: { id: "a1b2c3d4e5f6", change_count: 2, latest_revision: 2 },
       design: {
         read_url: "/api/records/a1b2c3d4e5f6",
@@ -111,7 +134,14 @@ describe("reading the server's RFQ payload", () => {
     expect(model.intentRecord.changeCount).toBe(2);
     expect(model.design.readUrl).toBe("/api/records/a1b2c3d4e5f6");
     expect(model.unmetRequirements).toEqual([
-      { text: "这里要加个卡扣", reason: "模板没有卡扣参数", recordedAt: "2026-01-02T00:00:00Z" },
+      {
+        text: "这里要加个卡扣",
+        reason: "模板没有卡扣参数",
+        recordedAt: "2026-01-02T00:00:00Z",
+        reasonCode: "unmappable",
+        source: "nl",
+        templateId: "bracket",
+      },
     ]);
 
     // And it summarises without a further conversion step.

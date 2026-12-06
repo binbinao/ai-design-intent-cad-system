@@ -22,7 +22,9 @@ export type RfqReadModel = {
   rfqId: string;
   customer: { name: string; contact: string; note: string };
   material: { grade: string; densityGCm3: number | null; densitySource: string };
-  unmetRequirements: { text: string; reason: string; recordedAt: string }[];
+  unmetRequirements: UnmetRequirementView[];
+  /** The field's own heading from the server (ADR-0016's neutral wording). */
+  unmetRequirementsTitle: string;
   intentRecord: { id: string; changeCount: number; latestRevision: number };
   design: {
     readUrl: string;
@@ -33,12 +35,36 @@ export type RfqReadModel = {
   };
 };
 
+/**
+ * One requirement this template could not express.
+ *
+ * `reasonCode`, `source` and `templateId` are what turn a message into data:
+ * the first says *why* the system could not do it, the other two say which
+ * family could not, which is what the cross-RFQ summary groups by.
+ */
+export type UnmetRequirementView = {
+  text: string;
+  reason: string;
+  recordedAt: string;
+  reasonCode: string;
+  source: string;
+  templateId: string;
+};
+
 export type RfqRaw = {
   rfq_id: string;
   created_at: string;
   customer: { name: string; contact: string; note: string };
   material: { grade: string; density_g_cm3: number | null; density_source: string };
-  unmet_requirements: { text: string; reason: string; recorded_at: string }[];
+  unmet_requirements: {
+    text: string;
+    reason: string;
+    recorded_at: string;
+    reason_code?: string;
+    source?: string;
+    template_id?: string;
+  }[];
+  unmet_requirements_title?: string;
   intent_record: { id: string; change_count: number; latest_revision: number };
   design: {
     read_url: string;
@@ -67,7 +93,13 @@ export function fromServer(raw: RfqRaw): RfqReadModel {
       text: entry.text,
       reason: entry.reason,
       recordedAt: entry.recorded_at,
+      reasonCode: entry.reason_code ?? "",
+      source: entry.source ?? "",
+      templateId: entry.template_id ?? "",
     })),
+    // The heading is the server's copy; a missing one falls back to the ADR's
+    // own wording rather than to a second, invented spelling on this side.
+    unmetRequirementsTitle: raw.unmet_requirements_title ?? "本次未能满足的需求",
     intentRecord: {
       id: raw.intent_record.id,
       changeCount: raw.intent_record.change_count,
@@ -92,7 +124,8 @@ export type RfqSummary = {
   continueHref: string;
   /** True when a second design must be refused rather than offered. */
   acceptsAnotherDesign: false;
-  unmetRequirements: { text: string; reason: string }[];
+  unmetRequirementsTitle: string;
+  unmetRequirements: { text: string; reason: string; source: string; templateId: string }[];
 };
 
 const UNNAMED_CUSTOMER = "未填写客户";
@@ -106,9 +139,12 @@ export function summarise(rfq: RfqReadModel): RfqSummary {
     designLine: `设计 ${rfq.intentRecord.id} · ${rfq.intentRecord.changeCount} 条变更 · 第 ${rfq.intentRecord.latestRevision} 版`,
     continueHref: rfq.design.readUrl,
     acceptsAnotherDesign: false,
+    unmetRequirementsTitle: rfq.unmetRequirementsTitle,
     unmetRequirements: rfq.unmetRequirements.map((entry) => ({
       text: entry.text,
       reason: entry.reason,
+      source: entry.source,
+      templateId: entry.templateId,
     })),
   };
 }

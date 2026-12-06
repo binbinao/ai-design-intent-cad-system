@@ -11,6 +11,7 @@ import type { ConfirmBody, PreviewWire } from "./nlMapping";
 import type { Applied, Conflict, Template } from "./parameterPanel";
 import type { Failure, Violation } from "./previewState";
 import type { RfqRaw } from "./rfqView";
+import type { UnmetSummaryRaw } from "./unmetSummary";
 
 /**
  * The one violation shape in the app, re-exported from `previewState`.
@@ -315,6 +316,31 @@ export async function previewMapping(
     body: JSON.stringify({ sentence }),
   });
   return readJson<PreviewWire>(response);
+}
+
+/**
+ * Keep a sentence the template cannot express (ADR-0016).
+ *
+ * A second, explicit call rather than a side effect of the preview: interpretation
+ * never writes (ADR-0019), and recording a requirement is a write.  The server
+ * re-maps the sentence itself, so this cannot store a refusal the system would
+ * not have made — it answers 409 if the sentence now maps to changes.
+ */
+export async function recordRefusal(
+  recordId: string,
+  sentence: string,
+): Promise<RfqRaw & { revision: number }> {
+  const response = await fetch(`/api/records/${recordId}/nl/reject`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sentence }),
+  });
+  return readJson<RfqRaw & { revision: number }>(response);
+}
+
+/** The cross-RFQ view of what the templates could not express (ADR-0016). */
+export async function fetchUnmetSummary(): Promise<UnmetSummaryRaw> {
+  return readJson<UnmetSummaryRaw>(await fetch("/api/unmet-requirements"));
 }
 
 /**

@@ -156,18 +156,39 @@ class RecordStore:
         return updated
 
     def add_unmet_requirement(
-        self, paths: RecordPaths, *, text: str, reason: str
+        self,
+        paths: RecordPaths,
+        *,
+        text: str,
+        reason: str,
+        reason_code: str = "",
+        source: str = "",
+        template_id: str = "",
     ) -> Rfq:
         """Collect a requirement the template could not express (ADR-0016).
 
         Stored on the RFQ because it is part of the answer to the customer, and
         it changed no parameter — so it is not a line in the design's history.
+
+        Repeats are recorded again, not merged.  The same sentence asked twice is
+        two data points about how much that feature is wanted, and deciding that
+        the second one "is the same" would silently throw away a request — which
+        is the failure ADR-0016 exists to prevent.
         """
         current = self.rfq(paths)
         updated = replace(
             current,
             unmet_requirements=current.unmet_requirements
-            + (UnmetRequirement(text=text, reason=reason, recorded_at=rfq_doc.now()),),
+            + (
+                UnmetRequirement(
+                    text=text,
+                    reason=reason,
+                    recorded_at=rfq_doc.now(),
+                    reason_code=reason_code,
+                    source=source,
+                    template_id=template_id,
+                ),
+            ),
         )
         _write_rfq(paths, updated)
         return updated
@@ -204,6 +225,32 @@ class RecordStore:
     def latest_revision(self, paths: RecordPaths) -> int:
         entries = intent.read_changes(paths.intent_file)
         return entries[-1].sequence
+
+    def unmet_requirements(self) -> list[tuple[str, UnmetRequirement]]:
+        """Every RFQ's unmet requirements, as (rfq_id, requirement) pairs.
+
+        A report, not a query: the directory is walked rather than indexed, since
+        the MVP has no database and the file *is* the truth (ADR-0023/0024).
+
+        A directory that cannot be read is skipped instead of failing the whole
+        report — one half-written `rfq.json` must not hide every other RFQ's
+        evidence.  Anything skipped is a corrupt record, which its own RFQ read
+        reports when someone opens it; that is the right place to notice it.
+        """
+        if not self.root.is_dir():
+            return []
+        collected: list[tuple[str, UnmetRequirement]] = []
+        for directory in sorted(self.root.iterdir()):
+            if not directory.is_dir():
+                continue
+            paths = RecordPaths(record_id=directory.name, directory=directory)
+            try:
+                document = self.rfq(paths)
+            except DerivationFailure:
+                continue
+            for requirement in document.unmet_requirements:
+                collected.append((document.rfq_id, requirement))
+        return collected
 
 
 def _write_rfq(paths: RecordPaths, document: Rfq) -> None:

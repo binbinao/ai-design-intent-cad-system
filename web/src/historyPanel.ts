@@ -24,6 +24,12 @@ export type HistoryRow = {
   massAfter: number | null;
   massDelta: number | null;
   isMilestone: boolean;
+  /** A refusal: a line that changed nothing, kept so refusals are countable. */
+  isRejection: boolean;
+  /** The sentence a line came from (a confirmed change or a refusal), verbatim. */
+  sentence: string | null;
+  /** The reason a refusal was given, in the server's own copy. */
+  rejectionReason: string | null;
   /** The name the user gave a milestone; null for ordinary changes. */
   label: string | null;
   /** For an undo or redo: the line it reverses. */
@@ -56,6 +62,10 @@ type ServerEntry = {
   mass_delta_g?: number | null;
   reverts_sequence?: number | null;
   milestone_label?: string | null;
+  /** Present on an NL line (a change or a refusal): the sentence it came from. */
+  nl_request?: { sentence: string } | null;
+  /** Present only on a refusal: why it could not be mapped. */
+  rejection?: { reason_code: string; message: string } | null;
 };
 
 export type ServerHistory = {
@@ -100,6 +110,9 @@ export function historyFromServer(payload: ServerHistory): HistoryPanel {
     massAfter: entry.mass_after_g ?? null,
     massDelta: entry.mass_delta_g ?? null,
     isMilestone: entry.kind === "milestone",
+    isRejection: entry.kind === "rejection",
+    sentence: entry.nl_request?.sentence ?? null,
+    rejectionReason: entry.rejection?.message ?? null,
     label: entry.milestone_label ?? null,
     reverts: entry.reverts_sequence ?? null,
     isLatest: entry.sequence === payload.latest_revision,

@@ -147,6 +147,82 @@ describe("history rows", () => {
     expect(channelLabel("from_import")).toBe("from_import");
     expect(channelLabel("direct_edit")).toBe("直接编辑");
   });
+
+  it("shows a refusal as a refusal, not as a change that did nothing", () => {
+    // ADR-0016: a refused sentence is a line in the log, but it moved no value.
+    // The panel must not offer it for undo, nor read it as `changed: {}` — the
+    // two are different facts about the same record.
+    const withRefusal: ServerHistory = {
+      ...server,
+      latest_revision: 5,
+      entries: [
+        ...server.entries,
+        {
+          sequence: 5,
+          recorded_at: "2026-12-06T04:12:00Z",
+          kind: "rejection",
+          kind_hint: "rejection",
+          source_channel: "nl",
+          channel_label: "NL",
+          engine_version: "0.56.0",
+          template: { id: "bracket", version: "sha256:abc" },
+          changed: {},
+          parameters: { length: "120 mm", wall_thickness: "2.0 mm" },
+          quality: { mass_g: 58.9 },
+          mass_before_g: 58.9,
+          mass_after_g: 58.9,
+          mass_delta_g: 0,
+          reverts_sequence: null,
+          milestone_label: null,
+        },
+      ],
+    };
+
+    const refusal = row(historyFromServer(withRefusal), 4);
+
+    expect(refusal.isRejection).toBe(true);
+    expect(refusal.isMilestone).toBe(false);
+    expect(refusal.changed).toEqual({});
+    expect(refusal.isLatest).toBe(true);
+  });
+
+  it("keeps a refusal's own words and reason, so the line can be read", () => {
+    const withRefusal: ServerHistory = {
+      ...server,
+      latest_revision: 5,
+      entries: [
+        ...server.entries,
+        {
+          sequence: 5,
+          recorded_at: "2026-12-06T04:12:00Z",
+          kind: "rejection",
+          kind_hint: "rejection",
+          source_channel: "nl",
+          channel_label: "NL",
+          engine_version: "0.56.0",
+          template: { id: "bracket", version: "sha256:abc" },
+          changed: {},
+          parameters: { length: "120 mm", wall_thickness: "2.0 mm" },
+          quality: {},
+          reverts_sequence: null,
+          milestone_label: null,
+          nl_request: { sentence: "这里要加个卡扣" },
+          rejection: {
+            reason_code: "unmappable",
+            message: "这句话没能对应到当前模板的可改参数,本次没有应用任何改动。",
+          },
+        },
+      ],
+    };
+
+    const refusal = row(historyFromServer(withRefusal), 4);
+
+    expect(refusal.sentence).toBe("这里要加个卡扣");
+    expect(refusal.rejectionReason).toContain("没能对应");
+    // A confirmed change carries its sentence too — the same field, not a
+    // second one that could disagree.
+    expect(row(historyFromServer(server), 1).sentence).toBeNull();
+  });
 });
 
 describe("choosing a position to replay to", () => {

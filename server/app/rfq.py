@@ -88,14 +88,34 @@ class UnmetRequirement:
 
     It belongs to the RFQ, not to the change log: it changed no parameter, and
     it is delivered to the customer as part of the RFQ's answer.
+
+    `reason_code` is the machine-readable half of `reason` (which is the copy the
+    user was shown).  Keeping both means the requirement can be counted by cause
+    — "how often do we answer 看不懂 rather than 做不到" — without parsing prose.
+    `source` and `template_id` say where the requirement came from and which
+    family could not express it, which is what makes the field product data:
+    the answer to "what is each family missing?" is a group-by on these two.
+
+    All three default to empty so an `rfq.json` written before they existed keeps
+    opening; they are also what a hand-recorded requirement legitimately lacks.
     """
 
     text: str
     reason: str
     recorded_at: str
+    reason_code: str = ""
+    source: str = ""
+    template_id: str = ""
 
     def as_dict(self) -> dict[str, Any]:
-        return {"text": self.text, "reason": self.reason, "recorded_at": self.recorded_at}
+        return {
+            "text": self.text,
+            "reason": self.reason,
+            "recorded_at": self.recorded_at,
+            "reason_code": self.reason_code,
+            "source": self.source,
+            "template_id": self.template_id,
+        }
 
 
 @dataclass(frozen=True)
@@ -179,6 +199,11 @@ class Rfq:
                     text=str(entry.get("text") or ""),
                     reason=str(entry.get("reason") or ""),
                     recorded_at=str(entry.get("recorded_at") or ""),
+                    # Absent in a file written before the refusal path existed;
+                    # defaulting keeps it openable, as everywhere else here.
+                    reason_code=str(entry.get("reason_code") or ""),
+                    source=str(entry.get("source") or ""),
+                    template_id=str(entry.get("template_id") or ""),
                 )
                 for entry in payload.get("unmet_requirements") or ()
             ),

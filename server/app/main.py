@@ -24,12 +24,14 @@ And the history rules, which are what ticket #5 adds:
 
 from __future__ import annotations
 
+import csv
+import io
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -193,6 +195,16 @@ class NlApplyRequest(BaseModel):
     sentence: str = Field(min_length=1)
     changes: dict[str, str] = Field(min_length=1)
     base_revision: int | None = None
+
+
+class NlRejectRequest(BaseModel):
+    """A sentence the preview could not map, offered for recording (ADR-0016).
+
+    Only the sentence: the reason is re-derived server-side from the same seam,
+    so a caller cannot store a refusal the system never made.
+    """
+
+    sentence: str = Field(min_length=1)
 
 
 class AdoptFixRequest(BaseModel):
@@ -364,6 +376,59 @@ def create_app() -> FastAPI:
         paths = store.get(rfq_id)
         store.add_unmet_requirement(paths, text=request.text, reason=request.reason)
         return _rfq_payload(paths, store.rfq(paths))
+
+    @app.get("/api/unmet-requirements")
+    def unmet_requirement_summary(format: str = "json"):
+        """What this shop keeps being asked for and cannot express (ADR-0016).
+
+        The field's second purpose, stated in the ADR: 「两个部件族各自缺什么特征」
+        is the evidence template work should be prioritised from.  Answering that
+        needs a view across every RFQ, not one customer's page — so requirements
+        are grouped by family and, inside a family, by the sentence itself with a
+        count.  Grouping is exact (the user's words, verbatim): merging near
+        matches here would be the same fuzzy matching the refusal path refuses.
+
+        `?format=csv` is the same data as a file, because a product decision is
+        taken in a spreadsheet, not by reading JSON.
+        """
+        settings = get_settings()
+        pairs = _store(settings).unmet_requirements()
+
+        by_family: dict[str, dict[str, Any]] = {}
+        rows: list[dict[str, str]] = []
+        for rfq_id, requirement in pairs:
+            family = requirement.template_id or "unknown"
+            bucket = by_family.setdefault(
+                family, {"template_id": family, "count": 0, "phrases": []}
+            )
+            bucket["count"] += 1
+            phrase = next(
+                (entry for entry in bucket["phrases"] if entry["text"] == requirement.text),
+                None,
+            )
+            if phrase is None:
+                phrase = {"text": requirement.text, "count": 0}
+                bucket["phrases"].append(phrase)
+            phrase["count"] += 1
+            rows.append(
+                {
+                    "template_id": family,
+                    "rfq_id": rfq_id,
+                    "recorded_at": requirement.recorded_at,
+                    "text": requirement.text,
+                    "reason": requirement.reason,
+                    "reason_code": requirement.reason_code,
+                }
+            )
+
+        families = sorted(by_family.values(), key=lambda entry: entry["template_id"])
+        for bucket in families:
+            bucket["phrases"].sort(key=lambda entry: (-entry["count"], entry["text"]))
+
+        if format.lower() == "csv":
+            return _csv_response(rows)
+
+        return {"total": len(pairs), "by_family": families, "items": rows}
 
     @app.get("/api/records/{record_id}")
     def read_record(record_id: str) -> dict[str, Any]:
@@ -585,6 +650,103 @@ def create_app() -> FastAPI:
         payload["sentence"] = sentence
         payload["changes_map"] = changes
         payload["conflict"] = conflict
+        return payload
+
+    @app.post("/api/records/{record_id}/nl/reject")
+    def record_rejection(record_id: str, request: NlRejectRequest) -> dict[str, Any]:
+        """Keep a sentence the template cannot express, as data (ADR-0016).
+
+        This is the other half of the preview/confirm split.  A preview that says
+        "nothing here can be changed" writes nothing; submitting the sentence
+        *is* the act of asking, so the client records the refusal without a
+        second question.  Two documents grow by one entry each:
+
+        * the **RFQ** gains an unmet requirement — the user's words verbatim, the
+          reason the system gave, the family that could not express it;
+        * the **intent record** gains one `rejection` line, so refusals are
+          replayable and countable (ADR-0015), carrying the parameter set it did
+          *not* change.
+
+        Nothing is derived and no parameter moves: the design on disk is already
+        the design this sentence could not alter.  The line therefore copies the
+        current quality, which is what makes replay at that position reproduce
+        the same geometry (ADR-0023).
+
+        The sentence is mapped again rather than trusted.  Recording "unmappable"
+        for a sentence the system can now read would be a false entry in the
+        product data; the honest answer is a conflict, plus the proposal it
+        should have been confirmed as.
+        """
+        settings = get_settings()
+        paths = _store(settings).get(record_id)
+
+        sentence = request.sentence.strip()
+        if not sentence:
+            raise DerivationFailure(
+                kind=ErrorKind.INVALID_PARAMETERS,
+                message="这句话是空的,没有可记录的内容。",
+                detail="未满足需求记的是用户的原话,空句没有可保留的信息。",
+                fields={"field": "sentence"},
+            )
+
+        entries = intent.read_changes(paths.intent_file)
+        current = entries[-1]
+        template = load_template(_template_dir(settings, current.template_id))
+
+        result = nlmap.map_sentence(
+            template,
+            nlmap.MappingRequest.from_template(
+                template, current.parameters, sentence=sentence
+            ),
+            get_nl_mapper(),
+        )
+        if result.outcome != nlmap.OUTCOME_REJECTED or result.rejection is None:
+            raise DerivationFailure(
+                kind=ErrorKind.CONFLICT,
+                message="这句话现在能映射到参数改动了,不再算作未满足需求。",
+                detail="先确认它带来的改动;未满足需求只记当前模板确实做不到的话。",
+                fields={"sentence": sentence, "outcome": result.outcome},
+            )
+        rejection = result.rejection
+
+        store = _store(settings)
+        store.add_unmet_requirement(
+            paths,
+            text=sentence,
+            reason=rejection.message,
+            reason_code=rejection.reason_code,
+            source=intent.SOURCE_NL,
+            template_id=template.template_id,
+        )
+
+        # Appended after the RFQ write, and with the *current* parameters: a
+        # refusal is a fact about the log, and the log never learns a value the
+        # design does not have.
+        entry = intent.prepare_change(
+            paths.intent_file,
+            template_id=template.template_id,
+            template_version=template.version,
+            engine_version=current.engine_version,
+            parameters=dict(current.parameters),
+            changed={},
+            source=intent.SOURCE_NL,
+            quality=current.quality,
+            kind=intent.KIND_REJECTION,
+            nl_request={"sentence": sentence},
+            rejection={
+                "reason_code": rejection.reason_code,
+                "message": rejection.message,
+                "detail": rejection.detail,
+            },
+        )
+        intent.append_entry(paths.intent_file, entry)
+
+        payload = _rfq_payload(paths, store.rfq(paths))
+        payload["revision"] = entry.sequence
+        payload["rejection"] = {
+            **rejection.as_dict,
+            "sentence": sentence,
+        }
         return payload
 
     @app.get("/api/records/{record_id}/history")
@@ -958,6 +1120,27 @@ def _create(
     return paths, derivation, template
 
 
+def _csv_response(rows: list[dict[str, str]]) -> PlainTextResponse:
+    """The summary as CSV, with the header the columns actually have.
+
+    Written by hand rather than with `csv` because every field here is Chinese
+    text a spreadsheet must read back exactly; quoting through the stdlib is
+    fine, but the header order has to be stated somewhere either way.
+    """
+    columns = ["template_id", "rfq_id", "recorded_at", "text", "reason", "reason_code"]
+    buffer = io.StringIO()
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=columns, lineterminator="\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
+    return PlainTextResponse(
+        buffer.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="unmet-requirements.csv"'},
+    )
+
+
 def _rfq_payload(paths: RecordPaths, document: Rfq) -> dict[str, Any]:
     """The container plus a pointer to the one design it holds (ADR-0024/0025).
 
@@ -978,6 +1161,11 @@ def _rfq_payload(paths: RecordPaths, document: Rfq) -> dict[str, Any]:
         "customer": document.customer.as_dict(),
         "material": document.material.as_dict(),
         "unmet_requirements": [item.as_dict() for item in document.unmet_requirements],
+        # The field's own heading travels with it, so no view has to invent
+        # wording: ADR-0016 requires the neutral 「本次未能满足的需求」, and a
+        # browser that spelled it differently would turn a fact about this RFQ
+        # into a judgement about the person who asked.
+        "unmet_requirements_title": "本次未能满足的需求",
         "intent_record": {
             "id": document.intent_record.id,
             "change_count": len(changes),
@@ -1054,6 +1242,10 @@ def _history_pairs(
         previous = entries[index - 1] if index else None
         if entry.is_milestone:
             hint = "milestone"
+        elif entry.is_rejection:
+            # A refusal is not a change: the panel says so, so nobody looks for
+            # the value it changed or offers to undo it.
+            hint = "rejection"
         elif entry.source in (intent.SOURCE_UNDO, intent.SOURCE_REDO):
             hint = "revert"
         else:

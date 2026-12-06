@@ -22,6 +22,13 @@ Three kinds of line share the format, and `kind` is what tells them apart:
     A方案分界 marker: a name attached to the state the design is in, changing no
     parameter.  This is how "a design option starts here" stays inside the log
     instead of becoming a second source of truth.
+``rejection``
+    A sentence that could not be mapped to any parameter (ADR-0016).  It carries
+    the current parameter set unchanged and the sentence plus the reason, and it
+    exists so refusals can be replayed and counted — "how often is this family
+    asked for something it cannot express" is a fact about the log, not about a
+    side table.  It is *not* a change: undo never reaches past it (see
+    `_applied_changes`).
 
 Undo and redo are *changes* whose ``reverts_sequence`` names the line they
 reverse.  There is no undo stack anywhere: the stack is recovered by replaying
@@ -72,6 +79,12 @@ CHANNEL_LABELS = {
 
 KIND_CHANGE = "change"
 KIND_MILESTONE = "milestone"
+KIND_REJECTION = "rejection"
+
+#: Kinds that carry a parameter change.  Anything else is appended for its own
+#: sake and must be invisible to undo/redo — a refusal that changed no value is
+#: not something "undo" can reverse.
+CHANGE_KINDS = (KIND_CHANGE,)
 
 
 def channel_label(source: str) -> str:
@@ -106,10 +119,23 @@ class ChangeEntry:
     #: be answered from the record alone — the request that motivated the change
     #: is part of what the change *means*.
     nl_request: dict[str, str] | None = None
+    #: Only on `kind == "rejection"` (ADR-0016): why the sentence could not be
+    #: mapped, and which parameters the template offered instead.  The design is
+    #: deliberately absent — the line carries the parameter set it did not change.
+    rejection: dict[str, Any] | None = None
 
     @property
     def is_milestone(self) -> bool:
         return self.kind == KIND_MILESTONE
+
+    @property
+    def is_rejection(self) -> bool:
+        return self.kind == KIND_REJECTION
+
+    @property
+    def is_change(self) -> bool:
+        """A line that moved (or set) parameters — the only kind undo can reach."""
+        return self.kind in CHANGE_KINDS
 
     @property
     def mass_g(self) -> float | None:
@@ -132,6 +158,7 @@ class ChangeEntry:
             "milestone_label": self.milestone,
             "dfm_fix": self.dfm_fix,
             "nl_request": self.nl_request,
+            "rejection": self.rejection,
         }
 
 
@@ -177,6 +204,7 @@ def prepare_change(
     milestone: str | None = None,
     dfm_fix: dict[str, str] | None = None,
     nl_request: dict[str, str] | None = None,
+    rejection: dict[str, Any] | None = None,
 ) -> ChangeEntry:
     """Build the line that *would* be appended, without writing it.
 
@@ -199,6 +227,7 @@ def prepare_change(
         milestone=milestone,
         dfm_fix=dict(dfm_fix) if dfm_fix else None,
         nl_request=dict(nl_request) if nl_request else None,
+        rejection=dict(rejection) if rejection else None,
     )
 
 
@@ -235,6 +264,7 @@ def append_change(
     milestone: str | None = None,
     dfm_fix: dict[str, str] | None = None,
     nl_request: dict[str, str] | None = None,
+    rejection: dict[str, Any] | None = None,
 ) -> ChangeEntry:
     """Append one change line, creating the file if needed."""
     return append_entry(
@@ -253,6 +283,7 @@ def append_change(
             milestone=milestone,
             dfm_fix=dfm_fix,
             nl_request=nl_request,
+            rejection=rejection,
         ),
     )
 
@@ -360,8 +391,8 @@ def _applied_changes(entries: list[ChangeEntry]) -> list[ChangeEntry]:
     undone: list[int] = []
 
     for entry in entries:
-        if entry.is_milestone:
-            continue  # a marker is not a change; it leaves undo/redo untouched
+        if not entry.is_change:
+            continue  # a marker or a refusal is not a change; undo/redo unaffected
         if entry.source == SOURCE_UNDO:
             target = entry.reverts_sequence
             if target in applied:
@@ -386,7 +417,7 @@ def _undone_changes(entries: list[ChangeEntry]) -> list[tuple[ChangeEntry, int]]
     undone: list[tuple[int, int]] = []
 
     for entry in entries:
-        if entry.is_milestone:
+        if not entry.is_change:
             continue
         if entry.source == SOURCE_UNDO:
             target = entry.reverts_sequence
@@ -429,6 +460,7 @@ def _entry_to_json(entry: ChangeEntry) -> dict[str, Any]:
         "milestone": entry.milestone,
         "dfm_fix": entry.dfm_fix,
         "nl_request": entry.nl_request,
+        "rejection": entry.rejection,
     }
 
 
@@ -452,6 +484,7 @@ def _entry_from_json(payload: dict[str, Any], number: int) -> ChangeEntry:
             milestone=payload.get("milestone"),
             dfm_fix=payload.get("dfm_fix"),
             nl_request=payload.get("nl_request"),
+            rejection=payload.get("rejection"),
         )
     except (KeyError, TypeError) as exc:
         raise DerivationFailure(
