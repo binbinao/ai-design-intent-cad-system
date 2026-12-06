@@ -100,6 +100,16 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 .template:hover { border-color: #3a4653; }
 .template.active { border-color: var(--accent); background: #1b2634; }
 .template small { display: block; color: var(--muted); font-size: 11px; margin-top: 4px; }
+.template .template-name { display: block; font-weight: 600; }
+.template .template-code {
+  display: block;
+  margin-top: 5px;
+  font-size: 10px;
+  color: var(--muted);
+  word-break: break-all;
+  opacity: 0.85;
+}
+.template.active .template-code { color: var(--accent); opacity: 1; }
 
 /* -- parameters --------------------------------------------------------- */
 

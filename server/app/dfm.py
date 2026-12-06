@@ -46,8 +46,11 @@ from typing import Any
 #: Wall thickness below this is flagged as "below the suggested value".
 #: Measured against the real engine: see `check_wall_thickness`.
 MIN_WALL_MM = 2.0
-#: Draft angle below this is flagged.  The bracket exposes 0.5–5 deg.
-MIN_DRAFT_DEG = 1.0
+#: The fallback minimum draft angle is deliberately *absent*: each part family
+#: declares its own in `generator.toml` (`x-min-draft-deg`, read by
+#: `template.load_template`), because a bracket and an enclosure are released by
+#: different tools.  A module-level number here would be applied to whichever
+#: family happened to run, which is the cross-family leak ticket #13 forbids.
 
 #: The colour a violation's patch is painted in the preview.  One constant, so a
 #: screenshot and the GLB it came from can be compared by eye.
@@ -93,21 +96,27 @@ class Violation:
         }
 
 
-def check_draft(draft_angle_deg: float) -> list[Violation]:
-    """Record-tier check: a bare numeric comparison, no geometry involved."""
-    if draft_angle_deg >= MIN_DRAFT_DEG:
+def check_draft(draft_angle_deg: float, minimum_deg: float) -> list[Violation]:
+    """Record-tier check: a bare numeric comparison, no geometry involved.
+
+    `minimum_deg` is the *part family's* threshold, taken from its template
+    manifest, not a module constant: an enclosure's mould and a bracket's mould
+    are different processes, and applying one family's number to the other is a
+    wrong verdict that looks like a right one.
+    """
+    if draft_angle_deg >= minimum_deg:
         return []
     return [
         Violation(
             rule="min_draft",
             actual=draft_angle_deg,
-            threshold=MIN_DRAFT_DEG,
+            threshold=minimum_deg,
             unit="deg",
             location="template parameter draft_angle",
             message=(
-                f"拔模角 {draft_angle_deg:g}° 低于建议值 {MIN_DRAFT_DEG:g}°,"
+                f"拔模角 {draft_angle_deg:g}° 低于本部件族建议值 {minimum_deg:g}°,"
                 "脱模可能拉伤;建议提高到 "
-                f"{MIN_DRAFT_DEG:g}° 以上。"
+                f"{minimum_deg:g}° 以上。"
             ),
             id="min_draft@draft_angle",
             # Judged from a parameter, so there is no face to paint.

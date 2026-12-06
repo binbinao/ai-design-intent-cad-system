@@ -280,7 +280,9 @@ def test_a_wall_violation_still_produces_the_model_the_step_and_the_bom(
     assert result.volume_mm3 == pytest.approx(46011.98, abs=0.01)
     assert result.envelope_mm == pytest.approx((105.0, 65.0, 37.5), abs=0.01)
     assert result.bom.mass_g == pytest.approx(46011.98 * 1.36 / 1000, abs=0.01)
-    assert result.code == "ENC-100-60-35-W2.5-D1.5"
+    # The code names every geometry parameter the pattern carries, which is how
+    # the record says out loud what a supplier would need to make this part.
+    assert result.code == "ENC-100-60-35-W2.5-D1.5-B6-H3-T8"
 
 
 def test_the_production_step_does_not_carry_the_preview_highlight(
@@ -320,6 +322,7 @@ def test_the_same_thin_record_derives_the_same_highlighted_model_twice(
     ]
     # Same violation ids, so a highlight keeps its meaning across a replay.
     assert len(first.violations) == 1
+    assert first.violations[0].rule == "min_wall_thickness"
     assert first.violations[0].id == second.violations[0].id
     assert _binary_chunk(first.glb_path) == _binary_chunk(second.glb_path)
     assert _gltf_json(first.glb_path)["materials"] == _gltf_json(second.glb_path)["materials"]

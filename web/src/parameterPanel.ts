@@ -38,6 +38,15 @@ export type Template = {
   name: string;
   version: string;
   parameters: ParameterSpec[];
+  /**
+   * This family's own minimum draft angle, from its `generator.toml`.
+   *
+   * Optional because the type describes what the panel can render, and a family
+   * that declares none must render as "undeclared" rather than borrow a number.
+   */
+  min_draft_deg?: number;
+  /** The family's ordering-code pattern, verbatim; empty when it publishes none. */
+  order_code_pattern?: string;
 };
 
 /** One change the panel missed, as the server reports it. */

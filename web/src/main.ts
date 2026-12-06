@@ -82,6 +82,7 @@ import {
   visibleModel,
   type PreviewState,
 } from "./previewState";
+import { draftFloor, familyChoices, isSwitch } from "./familyPicker";
 import { fromServer, summarise, type RfqReadModel } from "./rfqView";
 import { createViewer, type Viewer } from "./viewer";
 
@@ -256,6 +257,14 @@ let latest: Revision | null = null;
 let rfq: RfqReadModel | null = null;
 /** The built-in density table, fetched once; empty until then. */
 let materialTable: MaterialTable | null = null;
+/**
+ * The families the server offered at boot.
+ *
+ * Cached so the picker can re-render its active state immediately on a switch
+ * without a second round trip — and so a failed re-fetch can never empty the
+ * picker, which would take away the user's only way to change family.
+ */
+let families: Template[] = [];
 /** Which violation row the user picked; drives the patch lit up in the model. */
 let selectedViolation: string | null = null;
 /**
@@ -574,10 +583,15 @@ function renderCheckStatus(): void {
 function renderParameters(): void {
   const template = panel.template;
   const viewingPast = isViewingHistory(history);
+  const floor = draftFloor(template);
+  // The draft floor is the family's own number, so it is shown beside the
+  // family name rather than in a global legend: a user comparing two families
+  // has to be able to see that they are held to different limits.
+  const familyFacts = floor === null ? "" : ` · 本族最小拔模 ${floor}°`;
   templateNameEl.textContent = template
     ? viewingPast
-      ? `${template.name} · 正在查看第 ${panel.revision} 条之后的状态(只读)`
-      : `${template.name} · 模板版本 ${template.version}`
+      ? `${template.name}${familyFacts} · 正在查看第 ${panel.revision} 条之后的状态(只读)`
+      : `${template.name}${familyFacts} · 模板版本 ${template.version}`
     : "";
 
   const pending = panel.pending;
@@ -889,19 +903,30 @@ function renderViolations(current: Revision): void {
   violationsEl.innerHTML = "";
   selectedViolation = null;
 
+  // Which family's rules produced this verdict, and what that family's draft
+  // floor was.  Without it a user switching families cannot tell that a
+  // different number was applied — the list would simply look different for no
+  // stated reason.
+  const floor = draftFloor(panel.template);
+  const family = familyLabel(current.template?.id ?? panel.template?.id);
+  const basis =
+    floor === null
+      ? family
+      : `${family} · 拔模下限 ${floor}°(本族模板声明)`;
+
   if (current.violations.length === 0) {
     // Wording is deliberate (ADR-0021): these are design boundaries being
     // respected, not a passing grade.
-    dfmSummaryEl.textContent = "没有参数低于建议值。";
+    dfmSummaryEl.textContent = `${basis}:没有参数低于建议值。`;
     const emptyItem = document.createElement("li");
     emptyItem.className = "violation none";
-    emptyItem.textContent = "壁厚与拔模角都在建议范围内。";
+    emptyItem.textContent = "壁厚与拔模角都在本族建议范围内。";
     violationsEl.append(emptyItem);
     return;
   }
 
   dfmSummaryEl.textContent =
-    `本设计有 ${current.violations.length} 处参数低于建议值,位置与改法见下。`;
+    `${basis}:本设计有 ${current.violations.length} 处参数低于建议值,位置与改法见下。`;
 
   // `violationRows` shadows nothing here, but naming the result `rows` would
   // collide with the panel's own row builder, so the two stay distinct.
@@ -1154,7 +1179,9 @@ async function markMilestone(): Promise<void> {
 
 async function openTemplate(chosen: Template): Promise<void> {
   // A new design: drafts, refusals, a conflict notice, the log and the preview
-  // all belong to the old one and must not leak into this part family.
+  // all belong to the old one and must not leak into this part family.  Written
+  // out field by field rather than trusting one helper, because the failure this
+  // prevents is silent: a bracket's 140 mm length arriving in an enclosure.
   panel = emptyPanel();
   history = emptyHistory();
   latest = null;
@@ -1164,7 +1191,12 @@ async function openTemplate(chosen: Template): Promise<void> {
   parameterErrorEl.hidden = true;
   measurementsEl.innerHTML = "";
   violationsEl.innerHTML = "";
+  dfmSummaryEl.textContent = "";
   logHintEl.textContent = "";
+  // The picker is re-rendered so the active family moves immediately, even if the
+  // creation below is slow or fails.  It reads the cached list, so a failed
+  // re-fetch cannot empty the picker and strand the user on one family.
+  renderTemplates(families);
   renderHistory();
   renderAll();
   setPreview(startLoading(preview, 1));
@@ -1189,6 +1221,58 @@ async function openTemplate(chosen: Template): Promise<void> {
   } catch (error) {
     reportFailure(error, 1);
   }
+}
+
+/**
+ * The family picker: both families side by side, each with its own numbers.
+ *
+ * The two lines under a name are the facts that actually differ — parameter count
+ * and the minimum draft angle — so a user can tell the families apart before
+ * clicking, and so the numbers quoted here are this family's own.  Choosing the
+ * family already open is not a switch: wiping a design because someone clicked
+ * the active button would make it a hazard.
+ */
+function renderTemplates(templates: Template[]): void {
+  const activeId = panel.template?.id ?? null;
+  templatesEl.innerHTML = "";
+
+  for (const choice of familyChoices(templates, activeId)) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "template";
+    button.dataset.familyId = choice.id;
+    button.classList.toggle("active", choice.active);
+    button.setAttribute("aria-pressed", String(choice.active));
+
+    const name = document.createElement("span");
+    name.className = "template-name";
+    name.textContent = choice.name;
+
+    const meta = document.createElement("small");
+    meta.className = "template-meta";
+    meta.textContent = choice.summary;
+
+    const code = document.createElement("code");
+    code.className = "template-code";
+    code.textContent = choice.orderCodePattern || "无订货码";
+    code.title = "订货码形状:改这些参数才能被这个料号指定";
+
+    button.append(name, meta, code);
+    button.addEventListener("click", () => {
+      const chosen = templates.find((entry) => entry.id === choice.id);
+      if (!chosen) return;
+      if (!isSwitch(activeId, chosen.id)) return;
+      void openTemplate(chosen);
+    });
+    templatesEl.append(button);
+  }
+}
+
+/** The family name for a template id, so a panel heading can name it. */
+function familyLabel(id: string | undefined): string {
+  if (!id) return "";
+  const known = panel.template?.id === id ? panel.template.name : id;
+  return known.includes("/") ? known.split("/")[0]!.trim() : known;
 }
 
 async function bootstrap(): Promise<void> {
@@ -1232,25 +1316,15 @@ async function bootstrap(): Promise<void> {
     const templates = await fetchTemplates();
     materialTable = await fetchMaterials();
     renderDensityTable();
-    templatesEl.innerHTML = "";
-    for (const entry of templates) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "template";
-      button.textContent = entry.name;
-      const meta = document.createElement("small");
-      meta.textContent = `${entry.parameters.length} 个参数 · ${entry.id}`;
-      button.append(meta);
-      button.addEventListener("click", () => {
-        templatesEl.querySelectorAll(".template").forEach((node) => {
-          node.classList.toggle("active", node === button);
-        });
-        void openTemplate(entry);
-      });
-      templatesEl.append(button);
+    families = templates;
+    renderTemplates(families);
+    // Open the first family so the page is usable on load, but leave both
+    // offered: the picker is not a modal choice.
+    const first = families[0];
+    if (first) {
+      await openTemplate(first);
+      renderTemplates(families);
     }
-    const first = templatesEl.querySelector<HTMLButtonElement>(".template");
-    if (first) first.click();
   } catch (error) {
     const failure =
       error instanceof ApiFailure
