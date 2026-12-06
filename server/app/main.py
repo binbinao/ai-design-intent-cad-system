@@ -23,8 +23,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app import intent, parameters
-from app.deriver import Material, derive, derive_parameters
+from app.deriver import derive, derive_parameters
 from app.errors import DerivationFailure, ErrorKind
+from app.rfq import Customer, Material, Rfq
 from app.settings import Settings
 from app.store import RecordPaths, RecordStore
 from app.template import Template, load_template
@@ -38,12 +39,6 @@ DEFAULT_MATERIAL = Material(
     density_source="builtin_table",
 )
 
-_MATERIAL_RECORD = {
-    "grade": DEFAULT_MATERIAL.grade,
-    "density_g_cm3": DEFAULT_MATERIAL.density_g_cm3,
-    "density_source": DEFAULT_MATERIAL.density_source,
-}
-
 _STATUS_BY_KIND = {
     ErrorKind.ENGINE_UNCONFIGURED: 503,
     ErrorKind.ENGINE_UNAVAILABLE: 502,
@@ -55,6 +50,7 @@ _STATUS_BY_KIND = {
     ErrorKind.CORRUPT_RECORD: 404,
     ErrorKind.TEMPLATE_NOT_FOUND: 404,
     ErrorKind.EXPORT_FAILED: 500,
+    ErrorKind.CONFLICT: 409,
 }
 
 _ENGINE_CHECKED: dict[str, str] = {}
@@ -71,6 +67,34 @@ def get_settings() -> Settings:
 
 class CreateRecordRequest(BaseModel):
     template_id: str
+
+
+class CustomerFields(BaseModel):
+    name: str = ""
+    contact: str = ""
+    note: str = ""
+
+
+class CreateRfqRequest(BaseModel):
+    template_id: str
+    customer: CustomerFields | None = None
+
+
+class CustomerPatchRequest(BaseModel):
+    """Only the fields that are present change; a partial edit stays partial."""
+
+    name: str | None = None
+    contact: str | None = None
+    note: str | None = None
+
+
+class AttachIntentRecordRequest(BaseModel):
+    record_id: str
+
+
+class UnmetRequirementRequest(BaseModel):
+    text: str = Field(min_length=1)
+    reason: str = ""
 
 
 class ParameterChangeRequest(BaseModel):
@@ -107,39 +131,70 @@ def create_app() -> FastAPI:
 
     @app.post("/api/records", status_code=201)
     def create_record(request: CreateRecordRequest) -> dict[str, Any]:
-        settings = get_settings()
-        _ensure_engine(settings)
-        template = load_template(_template_dir(settings, request.template_id))
+        """Create the RFQ container and its one design, then derive revision 1.
 
-        store = RecordStore(settings.data_dir / "records")
-        paths = store.create(template.template_id, _MATERIAL_RECORD)
-
-        defaults = {
-            name: _format_value(spec.default, spec.unit)
-            for name, spec in template.parameters.items()
-        }
-
-        # Derive before recording: the record is append-only, so it must never
-        # contain a state that failed to become geometry.
-        derivation = derive_parameters(
-            template_dir=template.directory,
-            parameters=defaults,
-            sequence=1,
-            engine_version=settings.solidcraft_version,
-            material=DEFAULT_MATERIAL,
-            out_dir=paths.derived_dir,
-            settings=settings,
-        )
-
-        intent.start_record(
-            paths.intent_file,
-            template_id=template.template_id,
-            template_version=template.version,
-            engine_version=settings.solidcraft_version,
-            parameters=defaults,
-            quality=derivation.quality(),
+        Answers with the *design* payload, which is the shape this route has
+        always had; `POST /api/rfqs` is the same creation seen as a container.
+        """
+        paths, derivation, template = _create(
+            settings=get_settings(), template_id=request.template_id, customer=None
         )
         return _record_payload(paths, derivation, template, revision=1)
+
+    @app.post("/api/rfqs", status_code=201)
+    def create_rfq(request: CreateRfqRequest) -> dict[str, Any]:
+        customer = None
+        if request.customer is not None:
+            customer = _customer_from(request.customer)
+        settings = get_settings()
+        paths, _derivation, _template = _create(
+            settings=settings, template_id=request.template_id, customer=customer
+        )
+        return _rfq_payload(paths, _store(settings).rfq(paths))
+
+    # -- the commercial layer: reads and writes that touch no geometry ----
+
+    @app.get("/api/rfqs/{rfq_id}")
+    def read_rfq(rfq_id: str) -> dict[str, Any]:
+        settings = get_settings()
+        store = _store(settings)
+        paths = store.get(rfq_id)
+        return _rfq_payload(paths, store.rfq(paths))
+
+    @app.patch("/api/rfqs/{rfq_id}/customer")
+    def edit_customer(rfq_id: str, request: CustomerPatchRequest) -> dict[str, Any]:
+        settings = get_settings()
+        store = _store(settings)
+        paths = store.get(rfq_id)
+        store.update_customer(
+            paths, name=request.name, contact=request.contact, note=request.note
+        )
+        return _rfq_payload(paths, store.rfq(paths))
+
+    @app.post("/api/rfqs/{rfq_id}/intent-record")
+    def attach_intent_record(
+        rfq_id: str, request: AttachIntentRecordRequest
+    ) -> dict[str, Any]:
+        settings = get_settings()
+        store = _store(settings)
+        paths = store.get(rfq_id)
+        store.attach_intent_record(paths, request.record_id)
+        return _rfq_payload(paths, store.rfq(paths))
+
+    @app.post("/api/rfqs/{rfq_id}/unmet-requirements", status_code=201)
+    def record_unmet_requirement(
+        rfq_id: str, request: UnmetRequirementRequest
+    ) -> dict[str, Any]:
+        """Collect a requirement the template could not express (ADR-0016).
+
+        It lands on the RFQ, not in the change log: nothing about the design
+        changed, and the deliverable reads it from here.
+        """
+        settings = get_settings()
+        store = _store(settings)
+        paths = store.get(rfq_id)
+        store.add_unmet_requirement(paths, text=request.text, reason=request.reason)
+        return _rfq_payload(paths, store.rfq(paths))
 
     @app.get("/api/records/{record_id}")
     def read_record(record_id: str) -> dict[str, Any]:
@@ -168,12 +223,17 @@ def create_app() -> FastAPI:
         # Build first, append second. The log is append-only (ADR-0023), so a
         # change that never became geometry must not be written at all — there is
         # no "insert then delete" that keeps the history honest.
+        #
+        # The material comes from the RFQ, not from a constant: a change must be
+        # weighed with the material this RFQ actually quotes (ADR-0024/0018).
+        rfq_document = _store(settings).rfq(paths)
         derivation = derive_parameters(
+            rfq=rfq_document,
             template_dir=template.directory,
             parameters=revised,
             sequence=revision,
             engine_version=current.engine_version,
-            material=DEFAULT_MATERIAL,
+            material=rfq_document.material,
             out_dir=paths.derived_dir,
             settings=settings,
         )
@@ -300,14 +360,113 @@ def _format_value(value: Any, unit: str) -> str:
 def _derive(
     settings: Settings, paths: RecordPaths, template: Template, revision: int
 ) -> Any:
+    """Derive the design of the RFQ in `paths`.
+
+    The material comes from the RFQ on disk, not from a constant: the mass in the
+    BOM must be the mass of *this* RFQ's material (ADR-0024/0018).
+    """
     return derive(
+        rfq=_store(settings).rfq(paths),
         record_path=paths.intent_file,
         template_dir=template.directory,
-        material=DEFAULT_MATERIAL,
         out_dir=paths.derived_dir,
         settings=settings,
         replay_to=revision,
     )
+
+
+def _customer_from(fields: CustomerFields) -> Customer:
+    name = fields.name.strip()
+    if not name:
+        # The only field a customer cannot do without: an RFQ nobody can be
+        # asked about is not a commercial document.  Structured so the UI can
+        # mark the input rather than parse prose.
+        raise DerivationFailure(
+            kind=ErrorKind.INVALID_PARAMETERS,
+            message="客户名称不能为空",
+            detail="RFQ 至少要记下客户是谁,否则这份询价无从对账。",
+            fields={"field": "customer.name"},
+        )
+    return Customer(name=name, contact=fields.contact.strip(), note=fields.note.strip())
+
+
+def _create(
+    settings: Settings, *, template_id: str, customer: Customer | None
+) -> tuple[RecordPaths, Any, Template]:
+    """Make the container, derive revision 1, then record it.
+
+    Derive before recording, deliberately: the intent record is append-only
+    (ADR-0023), so it must never contain a state that failed to become geometry.
+    """
+    _ensure_engine(settings)
+    template = load_template(_template_dir(settings, template_id))
+    material = DEFAULT_MATERIAL
+
+    store = _store(settings)
+    paths = store.create(template.template_id, material, customer=customer)
+
+    defaults = {
+        name: _format_value(spec.default, spec.unit)
+        for name, spec in template.parameters.items()
+    }
+
+    derivation = derive_parameters(
+        template_dir=template.directory,
+        parameters=defaults,
+        sequence=1,
+        engine_version=settings.solidcraft_version,
+        material=material,
+        out_dir=paths.derived_dir,
+        settings=settings,
+    )
+
+    intent.start_record(
+        paths.intent_file,
+        template_id=template.template_id,
+        template_version=template.version,
+        engine_version=settings.solidcraft_version,
+        parameters=defaults,
+        quality=derivation.quality(),
+    )
+    return paths, derivation, template
+
+
+def _rfq_payload(paths: RecordPaths, document: Rfq) -> dict[str, Any]:
+    """The container plus a pointer to the one design it holds (ADR-0024/0025).
+
+    Two documents, reported side by side and never merged: the customer fields,
+    material and unmet requirements are the RFQ's; the parameters are the
+    design's, and the `design` block says where to read the rest of it.
+
+    Nothing here derives geometry.  A commercial read or write — opening the
+    RFQ, renaming the customer, collecting an unmet requirement — must work
+    without the engine, both because it is faster and because a customer's name
+    has no reason to depend on a 584 MB binary being executable.
+    """
+    entry = intent.replay(paths.intent_file)
+    changes = intent.read_changes(paths.intent_file)
+    return {
+        "rfq_id": paths.record_id,
+        "created_at": document.created_at,
+        "customer": document.customer.as_dict(),
+        "material": document.material.as_dict(),
+        "unmet_requirements": [item.as_dict() for item in document.unmet_requirements],
+        "intent_record": {
+            "id": document.intent_record.id,
+            "change_count": len(changes),
+            "latest_revision": entry.sequence,
+        },
+        "design": {
+            "read_url": f"/api/records/{paths.record_id}",
+            "glb_url": (
+                f"/api/records/{paths.record_id}/preview/"
+                f"{paths.glb_for(entry.sequence).name}"
+            ),
+            "step_url": f"/api/records/{paths.record_id}/export/step",
+            "template": {"id": entry.template_id, "version": entry.template_version},
+            "parameters": entry.parameters,
+        },
+    }
 
 
 def _record_payload(
@@ -339,29 +498,5 @@ def _change_payload(entry: intent.ChangeEntry) -> dict[str, Any]:
         "parameters": entry.parameters,
         "quality": entry.quality,
     }
-
-
-def _drop_last_line(path: Path) -> None:
-    """Kept only for the one case where a line must not survive: never used.
-
-    The append path derives before appending, so there is no half-recorded
-    change to undo. This function exists as a guard against someone
-    reintroducing the write-then-derive order without noticing the cost.
-    """
-    raise AssertionError("intent records are append-only; a failed change must never be written")
-
-
-def _derive(
-    settings: Settings, paths: RecordPaths, template: Template, revision: int
-) -> Any:
-    return derive(
-        record_path=paths.intent_file,
-        template_dir=template.directory,
-        material=DEFAULT_MATERIAL,
-        out_dir=paths.derived_dir,
-        settings=settings,
-        replay_to=revision,
-    )
-
 
 app = create_app()
