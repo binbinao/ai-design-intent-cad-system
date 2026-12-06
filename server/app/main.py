@@ -10,10 +10,21 @@ are observable:
   change that never produced a design is not part of the design's history;
 * the engine is checked at startup and every request that needs it fails loudly
   with 503 if `SOLIDCRAFT_CLI` is unusable.
+
+And the history rules, which are what ticket #5 adds:
+
+* every change is appended *after* its geometry exists, so the record never
+  needs a line rewritten — the file is byte-prefix stable across the whole
+  session (`test_the_record_is_only_ever_appended_to_across_a_whole_session`);
+* undo and redo are themselves appended changes naming the line they reverse;
+  the undo stack is recovered from the log, never stored beside it;
+* a milestone is a line with no parameter change, so marking a design option
+  never disturbs replay, undo or redo.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app import intent, parameters
-from app.deriver import derive, derive_parameters
+from app.deriver import derive, derive_entry, derive_parameters
 from app.errors import DerivationFailure, ErrorKind
 from app.rfq import Customer, Material, Rfq
 from app.settings import Settings
@@ -50,29 +61,39 @@ _STATUS_BY_KIND = {
     ErrorKind.CORRUPT_RECORD: 404,
     ErrorKind.TEMPLATE_NOT_FOUND: 404,
     ErrorKind.EXPORT_FAILED: 500,
+    ErrorKind.NOTHING_TO_UNDO: 409,
     ErrorKind.CONFLICT: 409,
 }
 
-#: How a channel is spelled on screen.  The record keeps the token (ADR-0023:
-#: it is a stable field, not prose); the label is derived where it is shown, so
-#: adding a channel never rewrites history.  Unknown tokens fall back to
-#: themselves rather than being refused — the NL ticket chooses its own token,
-#: and a history line written by an older build must still render.
+#: How a channel is spelled on the `/changes` payload.  The record keeps the
+#: token (ADR-0023: it is a stable field, not prose); the label is derived where
+#: it is shown, so adding a channel never rewrites history.  Unknown tokens fall
+#: back to themselves rather than being refused — a history line written by an
+#: older build must still render.
+#:
+#: `intent.CHANNEL_LABELS` says the same thing in the module that owns the
+#: record, and is what the history panel reads (`channel_label`).  The wording of
+#: the default line differs by one character (「模板默认值」 here, 「模板默认」 there)
+#: and both are kept: each panel was built against its own key, and quietly
+#: changing either would rewrite copy a test pins.  The *tokens* come from
+#: `intent`, so one channel cannot be spelled two ways inside this file.
 _SOURCE_LABELS = {
-    "template_selected": "模板默认值",
-    "direct_edit": "直接编辑",
-    "natural_language": "自然语言",
+    intent.SOURCE_TEMPLATE_SELECTED: "模板默认值",
+    intent.SOURCE_DIRECT_EDIT: "直接编辑",
+    intent.SOURCE_NL: "自然语言",
 }
 
 #: The channels a change may claim to come from.  Deliberately a closed set:
 #: a record whose provenance is "whatever the browser felt like" cannot answer
 #: "was this spoken or typed?".
 #:
-#: `nl` is accepted as an alias because the NL-mapping ticket is written in
-#: parallel and may use either spelling; it is normalised on write, so the
-#: record only ever contains one token per channel and history stays queryable.
-_CHANNEL_ALIASES = {"nl": "natural_language"}
-_ACCEPTED_CHANNELS = frozenset({"direct_edit", "natural_language", "nl"})
+#: `natural_language` is accepted as an alias for `nl` because the two tickets
+#: that touch this channel were written in parallel and each picked a spelling.
+#: It is normalised on write, so the record only ever contains one token per
+#: channel (`intent.SOURCE_NL`) and history stays queryable.  The label the UI
+#: reads comes from `intent.channel_label`, so the wording is spelled once, in
+#: the module that owns the record (ADR-0019/0023).
+_CHANNEL_ALIASES = {"natural_language": intent.SOURCE_NL}
 
 _ENGINE_CHECKED: dict[str, str] = {}
 
@@ -120,11 +141,15 @@ class UnmetRequirementRequest(BaseModel):
 
 class ParameterChangeRequest(BaseModel):
     changes: dict[str, str] = Field(min_length=1)
-    source_channel: str = "direct_edit"
+    source_channel: str = intent.SOURCE_DIRECT_EDIT
     #: The revision the panel was showing when the user typed.  Optional: a
     #: caller that does not claim to have seen a specific revision cannot be
     #: in conflict with what it never saw.
     base_revision: int | None = None
+
+
+class MilestoneRequest(BaseModel):
+    label: str
 
 
 def create_app() -> FastAPI:
@@ -161,10 +186,14 @@ def create_app() -> FastAPI:
         Answers with the *design* payload, which is the shape this route has
         always had; `POST /api/rfqs` is the same creation seen as a container.
         """
+        settings = get_settings()
         paths, derivation, template = _create(
-            settings=get_settings(), template_id=request.template_id, customer=None
+            settings=settings, template_id=request.template_id, customer=None
         )
-        return _record_payload(paths, derivation, template, revision=1)
+        entries = intent.read_changes(paths.intent_file)
+        return _record_payload(
+            paths, derivation, template, entries[-1].sequence, entries=entries
+        )
 
     @app.post("/api/rfqs", status_code=201)
     def create_rfq(request: CreateRfqRequest) -> dict[str, Any]:
@@ -225,36 +254,43 @@ def create_app() -> FastAPI:
     def read_record(record_id: str) -> dict[str, Any]:
         settings = get_settings()
         paths = _store(settings).get(record_id)
-        entry = intent.replay(paths.intent_file)
+        entries = intent.read_changes(paths.intent_file)
+        entry = entries[-1]
         template = load_template(_template_dir(settings, entry.template_id))
-        derivation = _derive(settings, paths, template, revision=entry.sequence)
-        return _record_payload(paths, derivation, template, revision=entry.sequence)
+        derivation = _derive_entry(settings, paths, template, entry)
+        return _record_payload(
+            paths, derivation, template, entry.sequence, entries=entries
+        )
 
     @app.post("/api/records/{record_id}/parameters")
     def change_parameters(record_id: str, request: ParameterChangeRequest) -> dict[str, Any]:
         settings = get_settings()
         paths = _store(settings).get(record_id)
 
-        current = intent.replay(paths.intent_file)
-        template = load_template(_template_dir(settings, current.template_id))
-
-        if request.source_channel not in _ACCEPTED_CHANNELS:
+        # One gate, not two: the alias is resolved first so `natural_language`
+        # and `nl` are the same channel everywhere below, and everything that is
+        # not a user-writable channel is refused with the set of names it could
+        # have used.
+        channel = _CHANNEL_ALIASES.get(request.source_channel, request.source_channel)
+        if channel not in intent.USER_SOURCES:
             raise DerivationFailure(
                 kind=ErrorKind.INVALID_PARAMETERS,
                 message=(
-                    f"未知的修改通道:{request.source_channel!r};"
-                    f"只接受 {', '.join(sorted(_ACCEPTED_CHANNELS))}"
+                    f"未知的变更来源通道:{request.source_channel!r};"
+                    f"可用的是:{', '.join(intent.USER_SOURCES)}"
                 ),
                 fields={"source_channel": request.source_channel},
             )
-        channel = _CHANNEL_ALIASES.get(request.source_channel, request.source_channel)
+
+        entries = intent.read_changes(paths.intent_file)
+        current = entries[-1]
+        template = load_template(_template_dir(settings, current.template_id))
 
         # Checked against the template's declared ranges before the engine is
         # asked anything: a plainly impossible value is not worth a build, and
         # it must not reach the record.
         changes = parameters.validate(template, request.changes)
         revised = {**current.parameters, **changes}
-        revision = current.sequence + 1
 
         # ADR-0008: two channels write the same parameter set, the later write
         # wins, and both writes stay in the record.  "Later" is decided by the
@@ -271,18 +307,7 @@ def create_app() -> FastAPI:
         # The material comes from the RFQ, not from a constant: a change must be
         # weighed with the material this RFQ actually quotes (ADR-0024/0018).
         rfq_document = _store(settings).rfq(paths)
-        derivation = derive_parameters(
-            rfq=rfq_document,
-            template_dir=template.directory,
-            parameters=revised,
-            sequence=revision,
-            engine_version=current.engine_version,
-            material=rfq_document.material,
-            out_dir=paths.derived_dir,
-            settings=settings,
-        )
-
-        intent.append_change(
+        entry = intent.prepare_change(
             paths.intent_file,
             template_id=template.template_id,
             template_version=template.version,
@@ -290,18 +315,172 @@ def create_app() -> FastAPI:
             parameters=revised,
             changed=changes,
             source=channel,
-            quality=derivation.quality(),
+        )
+        derivation = _derive_entry(
+            settings, paths, template, entry, material=rfq_document.material
+        )
+        entry = _with_quality(entry, derivation)
+        intent.append_entry(paths.intent_file, entry)
+
+        payload = _record_payload(
+            paths, derivation, template, entry.sequence, entries=[*entries, entry]
+        )
+        payload["conflict"] = conflict
+        return payload
+
+    @app.get("/api/records/{record_id}/history")
+    def history(record_id: str) -> dict[str, Any]:
+        settings = get_settings()
+        paths = _store(settings).get(record_id)
+        entries = intent.read_changes(paths.intent_file)
+        undoing = intent.undo_target(entries)
+        redoing = intent.redo_target(entries)
+        return {
+            "record_id": paths.record_id,
+            "latest_revision": entries[-1].sequence,
+            "can_undo": undoing is not None,
+            "can_redo": redoing is not None,
+            "entries": [_history_entry(entry, previous, kind_hint) for entry, previous, kind_hint in _history_pairs(entries)],
+        }
+
+    @app.get("/api/records/{record_id}/replay/{position}")
+    def replay(record_id: str, position: int) -> dict[str, Any]:
+        settings = get_settings()
+        paths = _store(settings).get(record_id)
+        entries = intent.read_changes(paths.intent_file)
+        entry = intent.replay(paths.intent_file, position)
+        template = load_template(_template_dir(settings, entry.template_id))
+        derivation = _derive_entry(settings, paths, template, entry)
+        return _record_payload(
+            paths, derivation, template, entry.sequence, entries=entries
         )
 
-        payload = _record_payload(paths, derivation, template, revision=revision)
-        payload["conflict"] = conflict
+    @app.post("/api/records/{record_id}/undo")
+    def undo(record_id: str) -> dict[str, Any]:
+        settings = get_settings()
+        paths = _store(settings).get(record_id)
+        entries = intent.read_changes(paths.intent_file)
+
+        target = intent.undo_target(entries)
+        if target is None:
+            raise DerivationFailure(
+                kind=ErrorKind.NOTHING_TO_UNDO,
+                message="没有可撤销的变更:记录里只有模板默认状态。",
+                detail="撤销本身也是一条变更;先做一次改动才有东西可撤销。",
+            )
+
+        template = load_template(_template_dir(settings, target.template_id))
+        reversed_values = intent.reverse_of(target, entries)
+        current = entries[-1]
+
+        entry = intent.prepare_change(
+            paths.intent_file,
+            template_id=template.template_id,
+            template_version=template.version,
+            engine_version=current.engine_version,
+            parameters={**current.parameters, **reversed_values},
+            changed=reversed_values,
+            source=intent.SOURCE_UNDO,
+            quality=current.quality,
+            reverts_sequence=target.sequence,
+        )
+        derivation = _derive_entry(settings, paths, template, entry)
+        entry = _with_quality(entry, derivation)
+        intent.append_entry(paths.intent_file, entry)
+
+        payload = _record_payload(
+            paths, derivation, template, entry.sequence, entries=[*entries, entry]
+        )
+        payload["reverses_sequence"] = target.sequence
+        return payload
+
+    @app.post("/api/records/{record_id}/redo")
+    def redo(record_id: str) -> dict[str, Any]:
+        settings = get_settings()
+        paths = _store(settings).get(record_id)
+        entries = intent.read_changes(paths.intent_file)
+
+        target = intent.redo_target(entries)
+        anchor = intent.redo_anchor(entries)
+        if target is None or anchor is None:
+            raise DerivationFailure(
+                kind=ErrorKind.NOTHING_TO_UNDO,
+                message="没有可重做的变更:最近一次改动之后没有撤销。",
+                detail="重做只在撤销之后才有意义;新改动会丢弃未重做的撤销。",
+            )
+
+        template = load_template(_template_dir(settings, target.template_id))
+        current = entries[-1]
+
+        entry = intent.prepare_change(
+            paths.intent_file,
+            template_id=template.template_id,
+            template_version=template.version,
+            engine_version=current.engine_version,
+            parameters={**current.parameters, **target.changed},
+            changed=dict(target.changed),
+            source=intent.SOURCE_REDO,
+            quality=current.quality,
+            reverts_sequence=anchor,
+        )
+        derivation = _derive_entry(settings, paths, template, entry)
+        entry = _with_quality(entry, derivation)
+        intent.append_entry(paths.intent_file, entry)
+
+        payload = _record_payload(
+            paths, derivation, template, entry.sequence, entries=[*entries, entry]
+        )
+        payload["reapplies_sequence"] = target.sequence
+        return payload
+
+    @app.post("/api/records/{record_id}/milestones")
+    def add_milestone(record_id: str, request: MilestoneRequest) -> dict[str, Any]:
+        settings = get_settings()
+        paths = _store(settings).get(record_id)
+        entries = intent.read_changes(paths.intent_file)
+
+        label = request.label.strip()
+        if not label:
+            raise DerivationFailure(
+                kind=ErrorKind.INVALID_PARAMETERS,
+                message="方案分界需要一个名字,否则历史面板里无法定位到它。",
+                fields={"parameter": "label"},
+            )
+
+        current = entries[-1]
+        template = load_template(_template_dir(settings, current.template_id))
+
+        # Deriving the marker line is not busywork: it is the same state, so it
+        # proves the marker changed nothing, and it fills in the quality the panel
+        # shows beside the marker.
+        entry = intent.prepare_change(
+            paths.intent_file,
+            template_id=current.template_id,
+            template_version=current.template_version,
+            engine_version=current.engine_version,
+            parameters=dict(current.parameters),
+            changed={},
+            source=intent.SOURCE_MILESTONE,
+            quality=current.quality,
+            kind=intent.KIND_MILESTONE,
+            milestone=label,
+        )
+        derivation = _derive_entry(settings, paths, template, entry)
+        entry = _with_quality(entry, derivation)
+        intent.append_entry(paths.intent_file, entry)
+
+        payload = _record_payload(
+            paths, derivation, template, entry.sequence, entries=[*entries, entry]
+        )
+        payload["milestone"] = {"label": label}
         return payload
 
     @app.get("/api/records/{record_id}/changes")
     def list_changes(record_id: str) -> dict[str, Any]:
         settings = get_settings()
         paths = _store(settings).get(record_id)
-        return {"changes": [_change_payload(entry) for entry in intent.read_changes(paths.intent_file)]}
+        entries = intent.read_changes(paths.intent_file)
+        return {"changes": [_change_payload(entry) for entry in entries]}
 
     @app.get("/api/records/{record_id}/preview/{filename}")
     def preview(record_id: str, filename: str):
@@ -404,22 +583,41 @@ def _format_value(value: Any, unit: str) -> str:
     return str(value)
 
 
-def _derive(
-    settings: Settings, paths: RecordPaths, template: Template, revision: int
+def _derive_entry(
+    settings: Settings,
+    paths: RecordPaths,
+    template: Template,
+    entry: intent.ChangeEntry,
+    *,
+    material: Material | None = None,
 ) -> Any:
-    """Derive the design of the RFQ in `paths`.
+    """Derive the design one log line describes, using this RFQ's material.
 
-    The material comes from the RFQ on disk, not from a constant: the mass in the
-    BOM must be the mass of *this* RFQ's material (ADR-0024/0018).
+    Two things are being held together here, and both matter:
+
+    * the material comes from the RFQ on disk, not from a constant — the mass in
+      the BOM must be the mass of *this* RFQ's material (ADR-0024/0018);
+    * the line is derived *before* it is appended, so the record never has to be
+      rewritten to carry the quality attributes (ADR-0023).
     """
-    return derive(
-        rfq=_store(settings).rfq(paths),
-        record_path=paths.intent_file,
+    document = _store(settings).rfq(paths)
+    return derive_entry(
+        entry=entry,
         template_dir=template.directory,
+        material=material or document.material,
         out_dir=paths.derived_dir,
         settings=settings,
-        replay_to=revision,
+        rfq=document,
     )
+
+
+def _with_quality(entry: intent.ChangeEntry, derivation: Any) -> intent.ChangeEntry:
+    """The same line, with the quality attributes its derivation produced.
+
+    This happens *before* the append, so the file is written once and never
+    reopened — the property the whole log depends on.
+    """
+    return replace(entry, quality=derivation.quality())
 
 
 def _customer_from(fields: CustomerFields) -> Customer:
@@ -517,11 +715,18 @@ def _rfq_payload(paths: RecordPaths, document: Rfq) -> dict[str, Any]:
 
 
 def _record_payload(
-    paths: RecordPaths, derivation: Any, template: Template, revision: int
+    paths: RecordPaths,
+    derivation: Any,
+    template: Template,
+    revision: int,
+    entries: list[intent.ChangeEntry],
 ) -> dict[str, Any]:
+    latest = entries[-1].sequence
     return {
         "record_id": paths.record_id,
         "revision": revision,
+        "is_latest": revision == latest,
+        "latest_revision": latest,
         "template": {"id": template.template_id, "version": template.version},
         "parameters": derivation.parameters,
         "glb_url": f"/api/records/{paths.record_id}/preview/{derivation.glb_path.name}",
@@ -539,17 +744,65 @@ def _record_payload(
 
 
 def _change_payload(entry: intent.ChangeEntry) -> dict[str, Any]:
-    return {
-        "sequence": entry.sequence,
-        "recorded_at": entry.at,
-        "source_channel": entry.source,
-        "source_label": _SOURCE_LABELS.get(entry.source, entry.source),
-        "template": {"id": entry.template_id, "version": entry.template_version},
-        "engine_version": entry.engine_version,
-        "changed": entry.changed,
-        "parameters": entry.parameters,
-        "quality": entry.quality,
-    }
+    """One log line as the API spells it.
+
+    `entry.as_dict()` is the record's own vocabulary (`source_channel` plus the
+    `channel_label` the history panel reads), and `source_label` is added here
+    because the two endpoints that show a line — `/changes` and the conflict
+    notice — have always spelled the default channel 「模板默认值」.  Carrying
+    both keys means the browser reads one shape from either door instead of
+    discovering that two payloads describe the same line.
+    """
+    payload = entry.as_dict()
+    payload["source_label"] = _SOURCE_LABELS.get(entry.source, entry.source)
+    return payload
+
+
+def _history_pairs(
+    entries: list[intent.ChangeEntry],
+) -> list[tuple[intent.ChangeEntry, intent.ChangeEntry | None, str]]:
+    """Each entry with the line before it, so the panel can show mass on both sides.
+
+    `kind_hint` is "change" / "milestone" / "revert" — the last one marking an
+    undo or redo so the panel can say *why* a line exists, which is different
+    from deciding how to label its channel.
+    """
+    pairs: list[tuple[intent.ChangeEntry, intent.ChangeEntry | None, str]] = []
+    for index, entry in enumerate(entries):
+        previous = entries[index - 1] if index else None
+        if entry.is_milestone:
+            hint = "milestone"
+        elif entry.source in (intent.SOURCE_UNDO, intent.SOURCE_REDO):
+            hint = "revert"
+        else:
+            hint = "change"
+        pairs.append((entry, previous, hint))
+    return pairs
+
+
+def _history_entry(
+    entry: intent.ChangeEntry, previous: intent.ChangeEntry | None, hint: str
+) -> dict[str, Any]:
+    payload = entry.as_dict()
+    payload["kind_hint"] = hint
+    payload["mass_before_g"] = previous.mass_g if previous is not None else None
+    payload["mass_after_g"] = entry.mass_g
+    payload["mass_delta_g"] = (
+        None
+        if payload["mass_before_g"] is None or payload["mass_after_g"] is None
+        else round(payload["mass_after_g"] - payload["mass_before_g"], 2)
+    )
+    return payload
+
+
+def _drop_last_line(path: Path) -> None:
+    """Kept only for the one case where a line must not survive: never used.
+
+    Every write path derives before appending, so there is no half-recorded
+    change to undo. This function exists as a guard against someone
+    reintroducing the write-then-derive order without noticing the cost.
+    """
+    raise AssertionError("intent records are append-only; a failed change must never be written")
 
 
 def _conflict(

@@ -191,10 +191,10 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   gap: 12px;
 }
 .preview-head h2 { margin-bottom: 8px; }
-.status { font-size: 12px; color: var(--muted); }
-.status[data-tone="loading"] { color: var(--warn); }
-.status[data-tone="error"] { color: var(--error); }
+.status[data-tone="loading"] { color: var(--accent); }
 .status[data-tone="ready"] { color: var(--accent); }
+.status[data-tone="history"] { color: var(--warn); }
+.status[data-tone="error"] { color: var(--error); }
 
 .canvas-wrap {
   position: relative;
@@ -292,13 +292,16 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   min-height: 0;
 }
 .change {
+  background: var(--panel-2);
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 9px 11px;
   font-size: 12px;
   line-height: 1.55;
 }
-.change-head { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 11px; }
+/* Both renderers share this box: the change log writes `#3 · 直接编辑` inline,
+   the history panel writes `#3 / 直接编辑 / time` with the channel as a pill. */
+.change-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; color: var(--muted); font-size: 11px; }
 .change-source {
   border: 1px solid var(--line);
   border-radius: 5px;
@@ -306,7 +309,8 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   color: var(--ink);
 }
 .change-source[data-channel="direct_edit"] { border-color: #3c6ea8; color: #9ec5f7; }
-.change-source[data-channel="natural_language"] { border-color: #6b5a2f; color: #f0d29a; }
+.change-source[data-channel="natural_language"],
+.change-source[data-channel="nl"] { border-color: #6b5a2f; color: #f0d29a; }
 .change-body { margin-top: 5px; }
 .change-body .name { color: var(--muted); }
 .change-meta { margin-top: 5px; color: #6f7c8a; font-size: 11px; }
@@ -351,7 +355,7 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 .check-status[data-phase="done"] { color: #7dc08a; }
 .check-status[data-phase="failed"] { color: var(--error); }
 
-/* -- conflict notice --------------------------------------------------- */
+/* -- conflict notice (#6: 双通道冲突提示) --------------------------------- */
 
 .conflict {
   border: 1px solid var(--warn);
@@ -375,6 +379,60 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   padding: 2px 8px;
   cursor: pointer;
 }
+
+/* -- history panel (#5: 回放到任意点 / 撤销 / 重做 / 方案分界) ------------- */
+
+/* The base `.changes` / `.change` / `.change-head` / `.change-meta` rules live
+   above with the rest of the log panel; these are the pieces only the history
+   view emits, so the two renderers do not need two copies of the shared box. */
+.change.selected { border-color: var(--accent); background: rgba(110, 168, 254, 0.08); }
+.change.milestone { border-left: 3px solid #c9a227; }
+.change-position { color: #6f7c8a; font-variant-numeric: tabular-nums; }
+.change-channel {
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0 7px;
+  font-size: 10px;
+}
+.change-channel[data-channel="direct_edit"] { border-color: #3f6f8c; color: #8fc7e8; }
+/* Both spellings: `nl` is what the record stores, `natural_language` is the
+   alias a client may send, and a line either way must colour the same. */
+.change-channel[data-channel="nl"],
+.change-channel[data-channel="natural_language"] { border-color: #6a5a8c; color: #c3b0ec; }
+.change-channel[data-channel="undo"],
+.change-channel[data-channel="redo"] { border-color: #7a5c3f; color: #e8c79f; }
+.change-channel[data-channel="milestone"] { border-color: #8c7a3f; color: #e8dc9f; }
+.change-time { margin-left: auto; }
+.change-meta.no-change { color: #5d6874; }
+.change-jump {
+  margin-top: 6px;
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  padding: 2px 9px;
+  cursor: pointer;
+}
+.change-jump:hover:not(:disabled) { border-color: var(--accent); color: var(--ink); }
+.change-jump:disabled { opacity: 0.55; cursor: default; }
+
+.log-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.log-head h2 { margin: 0; }
+.log-actions { margin-left: auto; display: flex; gap: 6px; }
+.action {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--ink);
+  font-size: 11px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+.action:hover:not(:disabled) { border-color: var(--accent); }
+.action:disabled { opacity: 0.45; cursor: not-allowed; }
+.hint[data-tone="history"] { color: var(--warn); }
 
 .error { color: var(--error); font-size: 12px; margin: 10px 0 0; line-height: 1.5; }
 

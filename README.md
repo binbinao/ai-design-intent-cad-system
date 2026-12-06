@@ -31,9 +31,9 @@ For frontend iteration, run `npm run dev` in `web/` (port 5173, `/api` proxied t
 
 ```sh
 set -a; . ./.env; set +a
-.venv/bin/python -m pytest        # whole repo: 59 tests
-.venv/bin/python -m pytest server/tests   # just the derivation service
-cd web && npx vitest run          # preview state (6 tests)
+.venv/bin/python -m pytest        # whole repo: 120 tests
+.venv/bin/python -m pytest server/tests   # just the derivation service (88 tests)
+cd web && npx vitest run          # panel state, log, history, DFM, RFQ view (74 tests)
 cd web && npx tsc --noEmit        # type check
 ```
 
@@ -136,6 +136,15 @@ not. `length`, `width`, `height`, `wall_thickness`, `draft_angle` and
 | Timeout/failure never returns stale geometry | `deriver.py` raises; `previewState.ts` renders nothing |
 | One log line per change, with channel, time, engine and template version | `intent.py`, `main.py` |
 | Replay is deterministic | `test_derivation_flow.py` |
+| Every change carries the mass it produced, so a change's cost is readable from the file | `main.py` `_with_quality`, `test_history_api.py` |
+| A position replays to its own parameters *and* quality attributes | `test_record_history.py` |
+| The record is byte-prefix stable: no line is ever rewritten | `intent.append_entry` (one `O_APPEND` write), `test_history_api.py` |
+| Undo/redo are appended reverse changes; the stacks are recovered from the log | `intent.undo_target` / `redo_target`, `test_history_api.py` |
+| A design-option marker is a line with no parameter change | `intent.KIND_MILESTONE`, `test_history_api.py` |
+| Every parameter is listed with its label, meaning, range and unit | `template.py` (`parameters.zh.toml`), `parameterPanel.ts`, `test_parameter_panel.py` |
+| An out-of-range value is refused with the legal range, before a build | `parameterPanel.refuseLocally`, `parameters.validate`, `test_parameter_panel.py` |
+| One edit is one log line: no duplicate commit from re-render/blur | `parameterPanel.shouldSend`, `web/src/parameterPanel.test.ts` |
+| Opening a part family never fails on the customer's name being blank | `POST /api/records` (no `customer` claim), `openTemplate`, `test_rfq_container.py` |
 | Frontend has no geometry maths | `viewer.ts` only loads and frames |
 | Wall thickness below the suggestion is reported with actual value and threshold | `dfm.py` `check_wall_thickness`, `test_dfm_wall_thickness.py` |
 | A wall violation is highlighted in the preview and matches a list row | `deriver.py` `_paint_highlights`, `dfmPresentation.ts` |

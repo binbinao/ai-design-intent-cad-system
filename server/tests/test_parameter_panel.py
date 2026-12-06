@@ -273,7 +273,10 @@ def test_the_later_of_two_conflicting_writes_wins_and_both_stay_in_the_log(clien
     assert conflict["actual_revision"] == 2
     assert len(conflict["superseded"]) == 1
     superseded = conflict["superseded"][0]
-    assert superseded["source_channel"] == "natural_language"
+    # `natural_language` went in; the record stores the channel under one
+    # spelling (`intent.SOURCE_NL`), which is what history and the panel read.
+    assert superseded["source_channel"] == "nl"
+    assert superseded["source_label"] == "自然语言"
     assert superseded["changed"] == {"wall_thickness": "3 mm"}
     assert conflict["message"]
 
@@ -281,7 +284,7 @@ def test_the_later_of_two_conflicting_writes_wins_and_both_stay_in_the_log(clien
     log = client.get(f"/api/records/{record_id}/changes").json()["changes"]
     assert [line["source_channel"] for line in log] == [
         "template_selected",
-        "natural_language",
+        "nl",
         "direct_edit",
     ]
     assert log[1]["changed"] == {"wall_thickness": "3 mm"}
@@ -358,9 +361,10 @@ def test_the_natural_language_channel_is_stored_under_one_spelling(client):
     record_id = created["record_id"]
 
     # The NL ticket may spell its channel either way; the record must not end up
-    # with two spellings for one channel.
-    _change(client, record_id, changes={"width": "80 mm"}, source_channel="nl")
+    # with two spellings for one channel.  `nl` is the stored token, so the other
+    # spelling is what this exercises.
+    _change(client, record_id, changes={"width": "80 mm"}, source_channel="natural_language")
 
     log = client.get(f"/api/records/{record_id}/changes").json()["changes"]
-    assert log[-1]["source_channel"] == "natural_language"
+    assert log[-1]["source_channel"] == "nl"
     assert log[-1]["source_label"] == "自然语言"
