@@ -147,12 +147,41 @@ def derive(
             detail="模板升级会改变几何;要按旧模板重现,请检出该版本(ADR-0012/0023)。",
         )
 
-    engine_parameters = _engine_parameters(template, entry.parameters)
+    return derive_parameters(
+        template_dir=template_dir,
+        parameters=entry.parameters,
+        sequence=entry.sequence,
+        engine_version=entry.engine_version,
+        material=material,
+        out_dir=out_dir,
+        settings=settings,
+    )
+
+
+def derive_parameters(
+    *,
+    template_dir: Path,
+    parameters: dict[str, str],
+    sequence: int,
+    engine_version: str,
+    material: Material,
+    out_dir: Path,
+    settings: Settings,
+) -> Derivation:
+    """Derive a hypothetical parameter set without consulting the record.
+
+    Kept separate so a caller can build a design *before* deciding whether to
+    record it. The intent record is append-only (ADR-0023), so a change that
+    fails must never have been written — the only way to guarantee that is to
+    derive first and append second, never the reverse.
+    """
+    template = load_template(template_dir)
+    engine_parameters = _engine_parameters(template, parameters)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    # A fresh name per derivation: a half-written file from a failed run must
+    # A fresh name per revision: a half-written file from a failed run must
     # never be mistaken for this run's output.
-    stamp = f"{entry.sequence:04d}"
+    stamp = f"{sequence:04d}"
     glb_path = out_dir / f"design-{stamp}.glb"
     step_path = out_dir / f"design-{stamp}.step"
 
@@ -214,10 +243,10 @@ def derive(
             envelope_mm=envelope,
         ),
         violations=violations,
-        parameters=dict(entry.parameters),
+        parameters=dict(parameters),
         template_id=template.template_id,
         template_version=template.version,
-        engine_version=entry.engine_version,
+        engine_version=engine_version,
         code=str(inserted.get("code") or ""),
         volume_mm3=volume,
         envelope_mm=envelope,
