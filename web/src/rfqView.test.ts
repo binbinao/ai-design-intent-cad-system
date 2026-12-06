@@ -1,0 +1,84 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  canAttach,
+  refuseAnotherDesign,
+  summarise,
+  type RfqReadModel,
+} from "./rfqView";
+
+const rfq = (overrides: Partial<RfqReadModel> = {}): RfqReadModel => ({
+  rfqId: "a1b2c3d4e5f6",
+  customer: { name: "上海某汽车零部件", contact: "张工", note: "" },
+  material: { grade: "PA66-GF30", densityGCm3: 1.36, densitySource: "builtin_table" },
+  unmetRequirements: [],
+  intentRecord: { id: "a1b2c3d4e5f6", changeCount: 3, latestRevision: 3 },
+  design: {
+    readUrl: "/api/records/a1b2c3d4e5f6",
+    glbUrl: "/api/records/a1b2c3d4e5f6/preview/design-0003.glb",
+    stepUrl: "/api/records/a1b2c3d4e5f6/export/step",
+    template: { id: "bracket", version: "sha256:abcdef" },
+    parameters: { length: "120 mm" },
+  },
+  ...overrides,
+});
+
+describe("RFQ view model", () => {
+  it("labels the RFQ by its customer, which is what a person recognises", () => {
+    expect(summarise(rfq()).heading).toBe("上海某汽车零部件");
+  });
+
+  it("says the customer is missing rather than showing an internal id", () => {
+    const unnamed = summarise(
+      rfq({ customer: { name: "   ", contact: "", note: "" } }),
+    );
+
+    expect(unnamed.heading).toBe("未填写客户");
+    expect(unnamed.heading).not.toContain("a1b2c3d4e5f6");
+  });
+
+  it("names the design as a separate document with its change count", () => {
+    const summary = summarise(rfq());
+
+    expect(summary.designLine).toContain("a1b2c3d4e5f6");
+    expect(summary.designLine).toContain("3 条变更");
+    expect(summary.designLine).toContain("第 3 版");
+    expect(summary.continueHref).toBe("/api/records/a1b2c3d4e5f6");
+  });
+
+  it("offers no way to attach a second design", () => {
+    expect(summarise(rfq()).acceptsAnotherDesign).toBe(false);
+  });
+
+  it("carries the unmet requirements through to the screen", () => {
+    const summary = summarise(
+      rfq({
+        unmetRequirements: [
+          { text: "这里要加个卡扣", reason: "模板没有卡扣参数", recordedAt: "2026-01-01T00:00:00Z" },
+        ],
+      }),
+    );
+
+    expect(summary.unmetRequirements).toEqual([
+      { text: "这里要加个卡扣", reason: "模板没有卡扣参数" },
+    ]);
+  });
+
+  it("refuses a second design with an explanation, not a bare error", () => {
+    const model = rfq();
+
+    expect(canAttach(model, "other-record")).toBe(false);
+    const message = refuseAnotherDesign(model, "other-record");
+
+    expect(message).toBeTruthy();
+    expect(message).toContain("一条");
+    expect(message).toContain("a1b2c3d4e5f6");
+  });
+
+  it("treats re-stating the current design as a no-op rather than a refusal", () => {
+    const model = rfq();
+
+    expect(canAttach(model, "a1b2c3d4e5f6")).toBe(true);
+    expect(refuseAnotherDesign(model, "a1b2c3d4e5f6")).toBeNull();
+  });
+});

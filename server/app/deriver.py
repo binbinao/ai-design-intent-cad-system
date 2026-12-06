@@ -1,9 +1,18 @@
 """Seam A: the deterministic deriver.
 
-One call turns an intent record into geometry and production data:
+One call turns an RFQ and its design into geometry and production data:
 
-    intent record + replay target + template folder + material
-        -> GLB + STEP + simplified BOM + DFM violations
+    RFQ (customer, material, unmet requirements) + intent record + replay target
+        + template folder
+        -> GLB + STEP + simplified BOM + DFM violations + unmet requirements
+
+Note what the input is.  Since ADR-0024 the design and the commercial layer are
+two documents, so the deriver takes both: the *material* (and therefore the
+density behind every mass figure) comes from the RFQ, while the parameters and
+their history come from the intent record.  Handing the material in separately
+would let a caller derive with a material that the RFQ on disk never recorded,
+which is exactly the drift ADR-0018's "record the density used" is guarding
+against.
 
 What it deliberately does *not* do:
 
@@ -27,6 +36,7 @@ from typing import Any
 from app import dfm, intent
 from app.engine import EngineSession
 from app.errors import DerivationFailure, ErrorKind
+from app.rfq import Material, Rfq, UnmetRequirement
 from app.settings import Settings
 from app.template import Template, load_template
 
@@ -35,19 +45,7 @@ THICKNESS_MIN_EXPRESSION = f"{dfm.MIN_WALL_MM:g} mm"
 
 _NUMBER = re.compile(r"^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*([a-zA-Z°]*)\s*$")
 
-
-@dataclass(frozen=True)
-class Material:
-    """Material as the RFQ knows it: grade, density, and where the density came from.
-
-    Density is never guessed (ADR-0018).  A caller without a density must say so
-    by passing `density_g_cm3=None`, and the BOM then reports mass as
-    unavailable rather than inventing a number.
-    """
-
-    grade: str
-    density_g_cm3: float | None
-    density_source: str
+__all__ = ["Bom", "Derivation", "Material", "derive", "copy_export"]
 
 
 @dataclass(frozen=True)
@@ -89,6 +87,7 @@ class Derivation:
     code: str
     volume_mm3: float
     envelope_mm: tuple[float, float, float]
+    unmet_requirements: tuple[UnmetRequirement, ...] = ()
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -114,15 +113,16 @@ class Derivation:
 
 def derive(
     *,
+    rfq: Rfq,
     record_path: Path,
     template_dir: Path,
-    material: Material,
     out_dir: Path,
     settings: Settings,
     replay_to: int | None = None,
 ) -> Derivation:
-    """Derive the design at `replay_to` (default: the last line)."""
+    """Derive the design of `rfq` at `replay_to` (default: the last line)."""
     template = load_template(template_dir)
+    material = rfq.material
 
     if replay_to is not None:
         entry = intent.replay(record_path, replay_to)
@@ -223,6 +223,7 @@ def derive(
         code=str(inserted.get("code") or ""),
         volume_mm3=volume,
         envelope_mm=envelope,
+        unmet_requirements=rfq.unmet_requirements,
         extra={
             "engine_parameters": engine_parameters,
             "bodies": inserted.get("bodies") or [],
