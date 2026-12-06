@@ -14,7 +14,6 @@ are observable:
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app import intent, parameters
-from app.deriver import Material, derive
+from app.deriver import Material, derive, derive_parameters
 from app.errors import DerivationFailure, ErrorKind
 from app.settings import Settings
 from app.store import RecordPaths, RecordStore
@@ -119,15 +118,27 @@ def create_app() -> FastAPI:
             name: _format_value(spec.default, spec.unit)
             for name, spec in template.parameters.items()
         }
+
+        # Derive before recording: the record is append-only, so it must never
+        # contain a state that failed to become geometry.
+        derivation = derive_parameters(
+            template_dir=template.directory,
+            parameters=defaults,
+            sequence=1,
+            engine_version=settings.solidcraft_version,
+            material=DEFAULT_MATERIAL,
+            out_dir=paths.derived_dir,
+            settings=settings,
+        )
+
         intent.start_record(
             paths.intent_file,
             template_id=template.template_id,
             template_version=template.version,
             engine_version=settings.solidcraft_version,
             parameters=defaults,
+            quality=derivation.quality(),
         )
-
-        derivation = _derive(settings, paths, template, revision=1)
         return _record_payload(paths, derivation, template, revision=1)
 
     @app.get("/api/records/{record_id}")
@@ -154,6 +165,19 @@ def create_app() -> FastAPI:
         revised = {**current.parameters, **changes}
         revision = current.sequence + 1
 
+        # Build first, append second. The log is append-only (ADR-0023), so a
+        # change that never became geometry must not be written at all — there is
+        # no "insert then delete" that keeps the history honest.
+        derivation = derive_parameters(
+            template_dir=template.directory,
+            parameters=revised,
+            sequence=revision,
+            engine_version=current.engine_version,
+            material=DEFAULT_MATERIAL,
+            out_dir=paths.derived_dir,
+            settings=settings,
+        )
+
         intent.append_change(
             paths.intent_file,
             template_id=template.template_id,
@@ -162,21 +186,8 @@ def create_app() -> FastAPI:
             parameters=revised,
             changed=changes,
             source=request.source_channel,
-            quality=current.quality,
+            quality=derivation.quality(),
         )
-
-        try:
-            derivation = _derive(settings, paths, template, revision=revision)
-        except DerivationFailure:
-            # The line described a design that does not exist, so it is not
-            # history.  Dropping it keeps the log a faithful record of what was
-            # built, which is the property replay depends on.
-            _drop_last_line(paths.intent_file)
-            raise
-
-        # Now that the geometry exists, restate the mass the change produced, so
-        # the *next* change can say what it improved on.
-        _amend_last_line_quality(paths.intent_file, derivation.quality())
         return _record_payload(paths, derivation, template, revision=revision)
 
     @app.get("/api/records/{record_id}/changes")
@@ -331,23 +342,26 @@ def _change_payload(entry: intent.ChangeEntry) -> dict[str, Any]:
 
 
 def _drop_last_line(path: Path) -> None:
-    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    path.write_text("\n".join(lines[:-1]) + ("\n" if len(lines) > 1 else ""), encoding="utf-8")
+    """Kept only for the one case where a line must not survive: never used.
 
-
-def _amend_last_line_quality(path: Path, quality: dict[str, Any]) -> None:
-    """Attach the derived quality attributes to the line just appended.
-
-    A change line is written before its geometry exists (so a refused change can
-    simply not be recorded) and completed immediately afterwards.  It is one line
-    either way — the record never contains a line describing a design that was
-    never built.
+    The append path derives before appending, so there is no half-recorded
+    change to undo. This function exists as a guard against someone
+    reintroducing the write-then-derive order without noticing the cost.
     """
-    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    payload = json.loads(lines[-1])
-    payload["quality"] = quality
-    lines[-1] = json.dumps(payload, ensure_ascii=False)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    raise AssertionError("intent records are append-only; a failed change must never be written")
+
+
+def _derive(
+    settings: Settings, paths: RecordPaths, template: Template, revision: int
+) -> Any:
+    return derive(
+        record_path=paths.intent_file,
+        template_dir=template.directory,
+        material=DEFAULT_MATERIAL,
+        out_dir=paths.derived_dir,
+        settings=settings,
+        replay_to=revision,
+    )
 
 
 app = create_app()

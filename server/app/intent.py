@@ -55,6 +55,7 @@ def start_record(
     engine_version: str,
     template_version: str,
     source: str = "template_selected",
+    quality: dict[str, Any] | None = None,
 ) -> ChangeEntry:
     """Write the first line: the template's defaults, as the starting state."""
     return append_change(
@@ -65,7 +66,7 @@ def start_record(
         parameters=parameters,
         changed=dict(parameters),
         source=source,
-        quality={},
+        quality=quality,
     )
 
 
