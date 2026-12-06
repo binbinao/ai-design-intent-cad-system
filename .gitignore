@@ -30,3 +30,6 @@ solidcraft-cli*
 
 # macOS
 .DS_Store
+
+# 前端构建产物(由 web/ 源码生成)
+web/dist/
