@@ -4,6 +4,19 @@ name = "汽车电子件外壳 / Automotive Electronics Enclosure"
 license = "MIT"
 model = "housing.sc"
 min_solidcraft = "0.56.0"
+#: This family's minimum draft angle for the record-tier DFM check (ADR-0011).
+#: Per family, not global: an enclosure draws deeper than a flat bracket and the
+#: number is a process assumption of *this* part, so borrowing another family's
+#: value would silently change the verdict.  `x-` is the prefix the format
+#: reserves for keys the engine ignores; any other unknown key is refused.
+#:
+#: 1.5 deg is the practical floor for a 35 mm deep PA66-GF30 cavity with bosses
+#: to release.  It is deliberately *not* the bracket's 1.0: the same 1.2 deg that
+#: a bracket can release is below this family's limit, and that difference is
+#: what `test_switching_family_uses_the_new_familys_parameter_set_and_threshold`
+#: demonstrates.  The template's own default sits exactly at this floor — an
+#: honest "at the minimum", not a comfortable value.
+x-min-draft-deg = 1.5
 
 [parameters]
 cavity_length      = { type = "decimal", min = 40, max = 300, unit = "mm", default = 100 }
@@ -16,19 +29,30 @@ boss_hole_diameter = { type = "decimal", min = 1.5, max = 8,  unit = "mm", defau
 boss_height        = { type = "decimal", min = 3,  max = 40,  unit = "mm", default = 8 }
 closure_type       = { type = "choice", values = ["snap", "lip", "screw"], default = "lip" }
 
+#: Every *geometry* parameter is named here, because `generator.insert` only
+#: applies the parameters this pattern mentions — anything else in the override
+#: map is dropped without a warning (measured on 0.56.0; see
+#: `docs/research/template-parameter-audit.md`).  Pinning a parameter into the
+#: ordering code is therefore what makes it live.
+#:
+#: `closure_type` is deliberately absent: the MVP model is a one-piece open box
+#: with no lid feature, so the choice changes no geometry.  Putting a
+#: non-geometry knob in the part number would promise a difference the model
+#: cannot deliver.  It stays declared and recorded — see `INERT_BY_DESIGN` in
+#: `server/tests/test_parameter_effectiveness.py`.
 [[template]]
-pattern = "ENC-{cavity_length}-{cavity_width}-{cavity_depth}-W{wall_thickness}-D{draft_angle}"
-description = "Enclosure cavity {cavity_length}x{cavity_width}x{cavity_depth} mm, wall {wall_thickness} mm"
+pattern = "ENC-{cavity_length}-{cavity_width}-{cavity_depth}-W{wall_thickness}-D{draft_angle}-B{boss_diameter}-H{boss_hole_diameter}-T{boss_height}"
+description = "Enclosure cavity {cavity_length}x{cavity_width}x{cavity_depth} mm, wall {wall_thickness} mm, boss ⌀{boss_diameter}/{boss_hole_diameter}x{boss_height}"
 
-[rows."ENC-100-60-35-W2.5-D1.5"]
+[rows."ENC-100-60-35-W2.5-D1.5-B6-H3-T8"]
 source = "MVP 默认件,按 ADR-0022 由领域知识手搭"
 status = "needs_review"
 note = "未经真实件校准;壁厚检查报告 198/396 点低于 2mm,需真实件确认是否可接受"
 
-[rows."ENC-160-90-45-W3-D1.5"]
+[rows."ENC-160-90-45-W3-D1.5-B6-H3-T8"]
 source = "加大尺寸变体"
 status = "needs_review"
 
-[rows."ENC-60-40-25-W2-D1"]
+[rows."ENC-60-40-25-W2-D1-B6-H3-T8"]
 source = "小型外壳变体"
 status = "needs_review"

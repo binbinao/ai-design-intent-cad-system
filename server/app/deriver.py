@@ -235,7 +235,7 @@ def derive_parameters(
             "inspect.thickness", {"min": THICKNESS_MIN_EXPRESSION}
         )
 
-        violations = dfm.check_draft(_degrees(engine_parameters["draft_angle"]))
+        violations = dfm.check_draft(_degrees(engine_parameters["draft_angle"]), template.min_draft_deg)
         if isinstance(thickness, dict):
             violations += dfm.check_wall_thickness(thickness)
 
@@ -290,7 +290,9 @@ def derive_parameters(
                 "thickness": thickness,
                 "thresholds": {
                     "min_wall_mm": dfm.MIN_WALL_MM,
-                    "min_draft_deg": dfm.MIN_DRAFT_DEG,
+                    # This family's own number, so the payload cannot be read as
+                    # "the app's threshold" — it is this part's.
+                    "min_draft_deg": template.min_draft_deg,
                 },
                 "highlighted": painted,
             },

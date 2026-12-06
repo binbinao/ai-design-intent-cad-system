@@ -4,6 +4,11 @@ name = "汽车注塑支架 / Automotive Injection Bracket"
 license = "MIT"
 model = "bracket.sc"
 min_solidcraft = "0.56.0"
+#: This family's minimum draft angle for the record-tier DFM check (ADR-0011).
+#: Per family, not global: the number is a process assumption of *this* part, so
+#: borrowing another family's value would silently change the verdict.  `x-` is
+#: the prefix the format reserves for keys the engine ignores.
+x-min-draft-deg = 1.0
 
 [parameters]
 length         = { type = "decimal", min = 40,  max = 400, unit = "mm", default = 120 }
@@ -14,19 +19,25 @@ draft_angle    = { type = "decimal", min = 0.5, max = 5,   unit = "deg", default
 hole_diameter  = { type = "decimal", min = 2,   max = 20,  unit = "mm", default = 6 }
 hole_inset     = { type = "decimal", min = 5,   max = 60,  unit = "mm", default = 12 }
 
+#: Both the hole and its inset are named here: `generator.insert` only applies
+#: the parameters this pattern mentions, so a parameter left out of the ordering
+#: code is silently inert (measured on 0.56.0; see
+#: `docs/research/template-parameter-audit.md`).  The earlier gap — `hole_inset`
+#: "not moving the geometry" — was this, not a defect in the model: through
+#: `component.set_link_parameters` the same value does move the holes.
 [[template]]
-pattern = "BRK-{length}-{width}-{height}-W{wall_thickness}-D{draft_angle}"
-description = "Bracket {length}x{width}x{height} mm, wall {wall_thickness} mm"
+pattern = "BRK-{length}-{width}-{height}-W{wall_thickness}-D{draft_angle}-H{hole_diameter}-I{hole_inset}"
+description = "Bracket {length}x{width}x{height} mm, wall {wall_thickness} mm, ⌀{hole_diameter} holes inset {hole_inset}"
 
-[rows."BRK-120-60-30-W2.5-D1.5"]
+[rows."BRK-120-60-30-W2.5-D1.5-H6-I12"]
 source = "MVP 默认件,按 ADR-0022 由领域知识手搭"
 status = "needs_review"
 note = "未经真实件校准"
 
-[rows."BRK-200-80-40-W3-D1.5"]
+[rows."BRK-200-80-40-W3-D1.5-H6-I12"]
 source = "加大尺寸变体"
 status = "needs_review"
 
-[rows."BRK-60-40-20-W2-D1"]
+[rows."BRK-60-40-20-W2-D1-H6-I12"]
 source = "小型支架变体"
 status = "needs_review"

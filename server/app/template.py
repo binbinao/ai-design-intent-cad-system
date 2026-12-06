@@ -82,6 +82,15 @@ class Template:
     version: str
     min_engine_version: str
     parameters: dict[str, ParameterSpec]
+    #: This family's own minimum draft angle, in degrees, read from its manifest.
+    #: A process assumption of the part, not of the application: an enclosure and
+    #: a bracket are moulded differently, so a shared constant would apply one
+    #: family's assumption to the other (ADR-0011's record-tier check).
+    min_draft_deg: float = 0.0
+    #: The ordering-code template, verbatim.  Shown because a parameter that the
+    #: code does not carry cannot be applied by `generator.insert`, so this is
+    #: the family's public promise of what a quote can specify.
+    order_code_pattern: str = ""
 
     def describe(self) -> dict[str, object]:
         return {
@@ -89,6 +98,8 @@ class Template:
             "name": self.name,
             "version": self.version,
             "parameters": [spec.describe() for spec in self.parameters.values()],
+            "min_draft_deg": self.min_draft_deg,
+            "order_code_pattern": self.order_code_pattern,
         }
 
 
@@ -143,7 +154,65 @@ def load_template(directory: Path) -> Template:
         version=template_version(directory),
         min_engine_version=str(manifest.get("min_solidcraft", "")),
         parameters=parameters,
+        min_draft_deg=_min_draft_deg(manifest, manifest_path),
+        order_code_pattern=_order_code_pattern(manifest),
     )
+
+
+def _order_code_pattern(manifest: dict) -> str:
+    """The first `[[template]]`'s pattern — the code shape this family quotes.
+
+    Empty when a package declares none: a family that publishes no ordering code
+    is unusual but not an error here, and refusing to load it would stop the
+    panel from even listing its parameters.
+    """
+    templates = manifest.get("template") or []
+    if not templates:
+        return ""
+    return str(templates[0].get("pattern") or "")
+
+
+#: The `x-` prefix is the one place the engine lets a package carry its own
+#: keys ("unknown keys in `generator.toml` are refused except `x-` keys"), so it
+#: is where a per-family manufacturing assumption belongs.
+_MIN_DRAFT_KEY = "x-min-draft-deg"
+
+
+def _min_draft_deg(manifest: dict, path: Path) -> float:
+    """The family's minimum draft angle, or a refusal.
+
+    Deliberately no fallback.  A family that does not say what its mould can
+    release has not defined its own DFM rule, and quietly applying another
+    family's number would make the verdict look authoritative while being about
+    a part nobody asked about.
+    """
+    if _MIN_DRAFT_KEY not in manifest:
+        raise DerivationFailure(
+            kind=ErrorKind.INVALID_PARAMETERS,
+            message=f"模板没有声明最小拔模阈值 {_MIN_DRAFT_KEY}:{path}",
+            detail=(
+                "每个部件族的最小拔模角是这族自己的工艺假设,不能借用别族的数。"
+                f"在 generator.toml 里加一行 `{_MIN_DRAFT_KEY} = <degree>`。"
+            ),
+            fields={"field": _MIN_DRAFT_KEY},
+        )
+    raw = manifest[_MIN_DRAFT_KEY]
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise DerivationFailure(
+            kind=ErrorKind.INVALID_PARAMETERS,
+            message=f"{_MIN_DRAFT_KEY} 不是数字:{raw!r}",
+            fields={"field": _MIN_DRAFT_KEY},
+        ) from exc
+    if value <= 0:
+        raise DerivationFailure(
+            kind=ErrorKind.INVALID_PARAMETERS,
+            message=f"{_MIN_DRAFT_KEY} 必须为正数,收到 {value:g}",
+            detail="零或负的拔模阈值等于不检查,不是一族有效的工艺假设。",
+            fields={"field": _MIN_DRAFT_KEY},
+        )
+    return value
 
 
 def _read_docs(directory: Path) -> tuple[dict[str, str], dict[str, str]]:
