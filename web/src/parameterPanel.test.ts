@@ -195,6 +195,10 @@ describe("parameter panel", () => {
     expect(row.refusal).not.toBeNull();
     expect(row.refusal!.message).toContain("40–400 mm");
     expect(row.refusal!.parameter).toBe("length");
+    // The field goes back to the value the design actually has: an input that
+    // keeps showing 9999 would be a number the record does not contain.
+    expect(row.draft).toBe("");
+    expect(row.value).toBe("120 mm");
   });
 
   it("refuses an out-of-range entry in the other direction too", () => {

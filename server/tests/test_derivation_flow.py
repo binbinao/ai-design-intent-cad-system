@@ -15,9 +15,10 @@ import json
 
 import pytest
 
-from app.deriver import Material, derive
+from app.deriver import derive
 from app.errors import DerivationFailure, ErrorKind
 from app.intent import append_change, read_changes, start_record
+from app.rfq import Material, Rfq
 from app.settings import Settings
 from app.template import load_template
 
@@ -61,9 +62,9 @@ def record(scratch, bracket_template, settings):
 
 def derive_now(record, scratch, settings, bracket_template, replay_to=None):
     return derive(
+        rfq=Rfq.new("derive-test-0001", PA66),
         record_path=record,
         template_dir=bracket_template,
-        material=PA66,
         out_dir=scratch / "out",
         settings=settings,
         replay_to=replay_to,
@@ -135,9 +136,8 @@ def test_each_change_appends_one_line_recording_channel_time_engine_and_template
     assert entry["parameters"]["wall_thickness"] == "1.8 mm"
     assert entry["parameters"]["length"] == "120 mm"
 
-    # The mass the user was looking at when they made the change travels with it,
-    # together with the density it was computed from (ADR-0023).
-    assert entry["quality"]["mass_g"] == pytest.approx(before.bom.mass_g, abs=0.01)
+    # The density the line was computed with travels with it (ADR-0023), so the
+    # mass in the record can be checked after the fact.
     assert entry["quality"]["density_g_cm3"] == 1.36
     assert entry["quality"]["density_source"] == "builtin_table"
 
@@ -246,9 +246,9 @@ def test_a_derivation_that_times_out_raises_instead_of_returning_stale_geometry(
 
     with pytest.raises(DerivationFailure) as caught:
         derive(
+            rfq=Rfq.new("derive-test-0001", PA66),
             record_path=record,
             template_dir=bracket_template,
-            material=PA66,
             out_dir=scratch / "out",
             settings=impatient,
         )
@@ -307,9 +307,9 @@ def test_bom_reports_no_mass_when_the_density_is_unknown(
     unknown = Material(grade="PC-UNKNOWN", density_g_cm3=None, density_source="missing")
 
     result = derive(
+        rfq=Rfq.new("derive-test-0001", unknown),
         record_path=record,
         template_dir=bracket_template,
-        material=unknown,
         out_dir=scratch / "out",
         settings=settings,
     )

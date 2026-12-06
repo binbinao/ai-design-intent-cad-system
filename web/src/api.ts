@@ -9,6 +9,7 @@
 import type { ChangeLinePayload } from "./changeLog";
 import type { Applied, Template } from "./parameterPanel";
 import type { Failure } from "./previewState";
+import type { RfqRaw } from "./rfqView";
 
 export type Violation = {
   rule: string;
@@ -73,9 +74,12 @@ export async function createRecord(templateId: string): Promise<Revision> {
   return readJson<Revision>(response);
 }
 
-export async function changeParameters(
-  request: { record_id: string; base_revision: number; source_channel: string; changes: Record<string, string> },
-): Promise<Revision> {
+export async function changeParameters(request: {
+  record_id: string;
+  base_revision: number;
+  source_channel: string;
+  changes: Record<string, string>;
+}): Promise<Revision> {
   const response = await fetch(`/api/records/${request.record_id}/parameters`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -90,9 +94,72 @@ export async function changeParameters(
   return readJson<Revision>(response);
 }
 
+export async function fetchRevision(recordIdOrUrl: string): Promise<Revision> {
+  const url = recordIdOrUrl.startsWith("/") ? recordIdOrUrl : `/api/records/${recordIdOrUrl}`;
+  return readJson<Revision>(await fetch(url));
+}
+
 export async function fetchChanges(recordId: string): Promise<ChangeLinePayload[]> {
   const body = await readJson<{ changes: ChangeLinePayload[] }>(
     await fetch(`/api/records/${recordId}/changes`),
   );
   return body.changes;
+}
+
+// -- the RFQ container (ADR-0024): reads and writes that touch no geometry --
+
+export async function createRfq(
+  templateId: string,
+  // Omitted when the customer is not known yet: the container is allowed to
+  // start unnamed, and supplying an empty name would be refused.
+  customer?: { name: string; contact?: string; note?: string },
+): Promise<RfqRaw> {
+  const response = await fetch("/api/rfqs", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(
+      customer === undefined
+        ? { template_id: templateId }
+        : { template_id: templateId, customer },
+    ),
+  });
+  return readJson<RfqRaw>(response);
+}
+
+export async function fetchRfq(rfqId: string): Promise<RfqRaw> {
+  return readJson<RfqRaw>(await fetch(`/api/rfqs/${rfqId}`));
+}
+
+export async function editCustomer(
+  rfqId: string,
+  fields: { name?: string; contact?: string; note?: string },
+): Promise<RfqRaw> {
+  const response = await fetch(`/api/rfqs/${rfqId}/customer`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(fields),
+  });
+  return readJson<RfqRaw>(response);
+}
+
+export async function addUnmetRequirement(
+  rfqId: string,
+  entry: { text: string; reason?: string },
+): Promise<RfqRaw> {
+  const response = await fetch(`/api/rfqs/${rfqId}/unmet-requirements`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: entry.text, reason: entry.reason ?? "" }),
+  });
+  return readJson<RfqRaw>(response);
+}
+
+/** Attaching a second design is refused by the server (ADR-0025); this surfaces it. */
+export async function attachIntentRecord(rfqId: string, recordId: string): Promise<RfqRaw> {
+  const response = await fetch(`/api/rfqs/${rfqId}/intent-record`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ record_id: recordId }),
+  });
+  return readJson<RfqRaw>(response);
 }

@@ -28,19 +28,32 @@ header.bar {
 header.bar h1 { margin: 0; font-size: 18px; letter-spacing: 0.04em; }
 header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 
+/* RFQ · 部件族 · 参数 · 预览 · DFM · 意图记录 */
 .layout {
   display: grid;
-  grid-template-columns: 220px 380px 1fr 300px;
-  grid-template-rows: minmax(560px, calc(100vh - 140px));
+  grid-template-columns: 250px 220px 340px 1fr 280px;
+  grid-template-rows: minmax(560px, calc(100vh - 140px)) 260px;
   gap: 14px;
   padding: 16px 20px 24px;
 }
-@media (max-width: 1400px) {
+.panel.rfq { grid-column: 1; grid-row: 1 / span 2; }
+.panel.templates { grid-column: 2; grid-row: 1 / span 2; }
+.panel.parameters { grid-column: 3; grid-row: 1 / span 2; }
+.panel.preview { grid-column: 4; grid-row: 1; }
+.panel.dfm { grid-column: 5; grid-row: 1; }
+.panel.log { grid-column: 4 / span 2; grid-row: 2; }
+
+@media (max-width: 1500px) {
   .layout {
-    grid-template-columns: 200px 340px 1fr;
-    grid-template-rows: minmax(480px, auto) auto;
+    grid-template-columns: 220px 200px 320px 1fr;
+    grid-template-rows: minmax(520px, auto) auto auto;
   }
-  .panel.log { grid-column: 1 / -1; }
+  .panel.rfq { grid-column: 1; grid-row: 1 / span 2; }
+  .panel.templates { grid-column: 2; grid-row: 1 / span 2; }
+  .panel.parameters { grid-column: 3; grid-row: 1 / span 2; }
+  .panel.preview { grid-column: 4; grid-row: 1; }
+  .panel.dfm { grid-column: 4; grid-row: 2; }
+  .panel.log { grid-column: 1 / -1; grid-row: 3; }
 }
 
 .panel {
@@ -59,6 +72,13 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   letter-spacing: 0.08em;
   color: var(--muted);
   text-transform: uppercase;
+}
+.subhead {
+  margin: 16px 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--muted);
 }
 .hint { margin: 0 0 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 
@@ -83,6 +103,9 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 
 /* -- parameters --------------------------------------------------------- */
 
+.parameter-form { display: flex; flex-direction: column; gap: 10px; }
+.parameter-hint { font-size: 11px; color: #6f7c8a; }
+
 .parameter-list {
   display: flex;
   flex-direction: column;
@@ -96,10 +119,14 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   display: grid;
   grid-template-columns: 1fr;
   gap: 4px;
+}
+.parameter-form .parameter { padding-bottom: 0; border-bottom: none; }
+
+.parameter-list .parameter {
   padding-bottom: 12px;
   border-bottom: 1px solid var(--line);
 }
-.parameter:last-child { border-bottom: none; }
+.parameter-list .parameter:last-child { border-bottom: none; }
 
 .parameter-head {
   display: flex;
@@ -107,13 +134,15 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   justify-content: space-between;
   gap: 8px;
 }
-.parameter-name { font-size: 13px; font-weight: 600; }
+.parameter-name { font-size: 13px; font-weight: 600; color: var(--ink); }
+.parameter-form .parameter-name { font-size: 12px; color: var(--muted); letter-spacing: 0.03em; }
 .parameter-id { color: var(--muted); font-size: 11px; font-family: ui-monospace, SFMono-Regular, monospace; }
 .parameter-meaning { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
 
 .parameter-field { display: flex; align-items: center; gap: 8px; }
 .parameter-field input,
-.parameter-field select {
+.parameter-field select,
+.parameter-form input {
   flex: 1;
   min-width: 0;
   background: var(--panel-2);
@@ -125,7 +154,8 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   font-family: inherit;
 }
 .parameter-field input:focus,
-.parameter-field select:focus {
+.parameter-field select:focus,
+.parameter-form input:focus {
   outline: none;
   border-color: var(--accent);
 }
@@ -160,6 +190,7 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   justify-content: space-between;
   gap: 12px;
 }
+.preview-head h2 { margin-bottom: 8px; }
 .status { font-size: 12px; color: var(--muted); }
 .status[data-tone="loading"] { color: var(--warn); }
 .status[data-tone="error"] { color: var(--error); }
@@ -205,7 +236,15 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 
 /* -- DFM --------------------------------------------------------------- */
 
-.violations { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
+.violations {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+}
 .violation {
   border: 1px solid var(--line);
   border-left: 3px solid var(--warn);
@@ -250,7 +289,7 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 .change-source[data-channel="natural_language"] { border-color: #6b5a2f; color: #f0d29a; }
 .change-body { margin-top: 5px; }
 .change-body .name { color: var(--muted); }
-.change-meta { margin-top: 5px; color: var(--muted); font-size: 11px; }
+.change-meta { margin-top: 5px; color: #6f7c8a; font-size: 11px; }
 
 /* -- conflict notice --------------------------------------------------- */
 
@@ -277,9 +316,9 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   cursor: pointer;
 }
 
-.error { color: var(--error); font-size: 12px; line-height: 1.5; margin: 8px 0 0; }
+.error { color: var(--error); font-size: 12px; margin: 10px 0 0; line-height: 1.5; }
 
-/* -- unsaved / pending -------------------------------------------------- */
+/* -- pending ----------------------------------------------------------- */
 
 .pending-note {
   margin: 0 0 10px;

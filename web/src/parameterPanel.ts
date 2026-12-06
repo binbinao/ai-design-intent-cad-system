@@ -205,7 +205,11 @@ export function submitEdit(current: PanelState, name: string): ChangeRequest | n
 
   const refusal = refuseLocally(spec, text);
   if (refusal) {
+    // The draft is dropped as well as refused: leaving "9999 mm" in the box
+    // would show a number the record does not contain, right next to the
+    // message saying it was not accepted.
     current.refusals[name] = refusal;
+    delete current.drafts[name];
     return null;
   }
 
