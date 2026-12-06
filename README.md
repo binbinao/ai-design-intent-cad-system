@@ -98,18 +98,33 @@ rediscover, so they are repeated here and at the call site.
 
 ## Known template gaps (not silently worked around)
 
-`generators/bracket/bracket.sc` declares `hole_diameter` and `hole_inset`, and
-they appear in `generator.toml`, but **changing them does not change the
-geometry**: volume and face count are identical for `hole_diameter` 6 → 20 and
-`hole_inset` 12 → 40. The hole feature is built from the values baked into
-`document.json` at construction time, and the pattern spacing expression is not
-re-evaluated from the new link parameters.
+`generators/bracket/bracket.sc` declares `hole_inset`, and it appears in
+`generator.toml`, but **changing it does not change the geometry**: volume and
+face count are identical for `hole_inset` 12 → 40. The `Hole1` feature stores
+both an expression `at` (which would follow the parameter) and a hard-coded
+`position` snapshot `[12, 12, 30]`; the engine rebuilds from `position`, so the
+first hole never moves and the pattern shifts with it. The pattern's `spacing1`
+/ `spacing2` expressions do re-evaluate, but they cannot compensate for a fixed
+anchor.
 
-The order code does not include them either, so this is invisible from the
-outside. It is recorded here rather than hidden because the parameter panel
+> **Correction (2026-12-06).** An earlier version of this note also listed
+> `hole_diameter` as inert. That is wrong: `hole_diameter` 6 → 20 mm changes the
+> volume from 41717.63 to 38743.7 mm³ and the face count from 15 to 27, so it
+> takes effect. Only `hole_inset` is inert. Measured per-parameter results for
+> both templates are in `docs/research/template-parameter-audit.md`.
+
+Removing the `position` key, or writing expressions into it, both fail: the
+engine rejects the design with `missing field 'position'`, so `position` is a
+required fixed point and expressions belong only in `at`. Fixing this needs the
+template rebuilt around a hole feature that can follow a face or edge (the
+engine documents a `references` option for `solid.hole`), not a hand edit of the
+JSON.
+
+The order code does not include `hole_inset` either, so this is invisible from
+the outside. It is recorded here rather than hidden because the parameter panel
 promises these fields are meaningful: until the template is rebuilt, they are
-not. `length`, `width`, `height`, `wall_thickness` and `draft_angle` all change
-geometry correctly and are covered by tests.
+not. `length`, `width`, `height`, `wall_thickness`, `draft_angle` and
+`hole_diameter` all change geometry correctly and are covered by tests.
 
 ## Guardrails, and where they live
 
