@@ -1,0 +1,85 @@
+name: engine contract
+
+# Guards the engine pin (ADR-0009). A version bump, a schema reword or a command
+# appearing/disappearing must turn this red *before* it can change a derived weight.
+# The engine binary is fetched at the exact locked version; nothing is resolved
+# "same minor or newer", because that is the failure mode this job exists to catch.
+
+on:
+  push:
+    branches:
+      - spec/mvp-implementation
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: engine-contract-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SOLIDCRAFT_VERSION: "0.56.0"
+      ENGINE_CONTRACT_REQUIRE_ENGINE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fail if the snapshot and this workflow disagree on the version
+        run: |
+          locked=$(python3 -c "import json;print(json.load(open('tests/contract/snapshots/engine-contract.json'))['locked_version'])")
+          if [ "$locked" != "$SOLIDCRAFT_VERSION" ]; then
+            echo "::error::workflow pins $SOLIDCRAFT_VERSION but the snapshot locks $locked"
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install test dependencies
+        run: python -m pip install -r tests/contract/requirements.txt
+
+      - name: Cache the engine binary
+        id: engine-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/solidcraft
+          key: solidcraft-cli-${{ env.SOLIDCRAFT_VERSION }}-linux-x86_64
+
+      - name: Fetch the pinned engine
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/solidcraft"
+          mkdir -p "$dest"
+          asset="solidcraft-cli-${SOLIDCRAFT_VERSION}-linux-x86_64.tar.gz"
+          base="https://github.com/tangency-labs/solidcraft/releases/download/v${SOLIDCRAFT_VERSION}"
+          curl -fsSL -o "$RUNNER_TEMP/$asset" "$base/$asset"
+          curl -fsSL -o "$RUNNER_TEMP/SHA256SUMS.txt" "$base/SHA256SUMS.txt"
+          ( cd "$RUNNER_TEMP" && grep " $asset\$" SHA256SUMS.txt | sha256sum -c - )
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$dest"
+          find "$dest" -type f -name 'solidcraft-cli*' -exec chmod +x {} \;
+
+      - name: Point SOLIDCRAFT_CLI at the pinned binary
+        run: |
+          set -euo pipefail
+          cli=$(find "$RUNNER_TEMP/solidcraft" -type f -name 'solidcraft-cli*' | head -n 1)
+          if [ -z "$cli" ]; then
+            echo "::error::no solidcraft-cli in the extracted archive"
+            exit 1
+          fi
+          echo "SOLIDCRAFT_CLI=$cli" >> "$GITHUB_ENV"
+          "$cli" --version
+
+      - name: Engine version guard, command surface and key command schemas
+        run: python -m pytest tests/contract -v
+
+      - name: Show what to do when the contract drifts
+        if: failure()
+        run: |
+          echo "If the drift is an intended upgrade, regenerate deliberately and review the diff:"
+          echo "  SOLIDCRAFT_CLI=\$PWD/<new-cli> python tests/contract/regenerate_contract_snapshot.py --accept-version-change"
+          echo "Otherwise point SOLIDCRAFT_CLI back at the pinned binary (${SOLIDCRAFT_VERSION})."

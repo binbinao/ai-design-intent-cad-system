@@ -1,0 +1,28 @@
+#!/bin/sh
+# A stand-in engine binary for the contract tests.
+#
+# It answers only the two things the contract harness asks of an engine:
+#   --version   prints "solidcraft-cli $FAKE_ENGINE_VERSION"
+#   commands    prints the JSON at $FAKE_ENGINE_COMMANDS_JSON
+#
+# That lets a test pretend the configured binary is, say, a 0.55.0 build whose
+# command list is missing `inspect.thickness`, and watch the real snapshot
+# comparison catch it. Nothing else about the engine is simulated.
+case "$1" in
+  --version)
+    printf 'solidcraft-cli %s\n' "${FAKE_ENGINE_VERSION:-0.0.0}"
+    exit 0
+    ;;
+  commands)
+    if [ -z "${FAKE_ENGINE_COMMANDS_JSON:-}" ] || [ ! -f "${FAKE_ENGINE_COMMANDS_JSON}" ]; then
+      printf 'fake-solidcraft-cli: FAKE_ENGINE_COMMANDS_JSON is not a readable file\n' >&2
+      exit 66
+    fi
+    cat "${FAKE_ENGINE_COMMANDS_JSON}"
+    exit 0
+    ;;
+  *)
+    printf 'fake-solidcraft-cli: unsupported argument %s\n' "$1" >&2
+    exit 64
+    ;;
+esac
