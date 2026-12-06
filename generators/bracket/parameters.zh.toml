@@ -1,0 +1,28 @@
+# 参数面板上的中文说明(支架族)
+#
+# 这个文件不是几何定义的一部分,引擎也不读它。`generator.toml` 的 `[parameters]`
+# 被引擎严格校验(只接受 type/values/labels/codes/min/max/step/digits/unit/default/escape,
+# 多一个字段就整套拒绝),所以面板要显示的「名称、含义」只能放在模板目录里的旁挂文档。
+#
+# 规则:凡是 `generator.toml` 里声明的参数,这里都要有一行 label 和一行 meaning——
+# `server/tests/test_parameter_panel.py` 会检查,少写一个就等于面板上少一列说明。
+#
+# 只改这里的文案不会改变模板版本:版本摘要只覆盖几何(getter 见 template.py)。
+
+[labels]
+length = "总长"
+width = "总宽"
+height = "总高"
+wall_thickness = "壁厚"
+draft_angle = "拔模角"
+hole_diameter = "安装孔径"
+hole_inset = "孔边距"
+
+[meanings]
+length = "沿 X 方向的整体长度,决定安装孔沿长边的间距与包络长边。"
+width = "沿 Y 方向的整体宽度,与总长一起决定安装孔阵列的横向间距。"
+height = "沿 Z 方向的整体高度,即底面到开口上沿的距离。"
+wall_thickness = "壳体壁的料厚;它同时决定重量,低于建议值时拐角处会注不满。"
+draft_angle = "拔模面相对开模方向的倾角;低于本部件族的最小拔模阈值就脱不了模。"
+hole_diameter = "安装螺栓过孔的直径,按客户螺栓规格填;过小装不进,过大削弱孔边。"
+hole_inset = "安装孔中心到制件边缘的距离;太小的孔边距在装配时会崩边。"

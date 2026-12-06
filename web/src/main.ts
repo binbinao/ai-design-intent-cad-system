@@ -1,15 +1,21 @@
 /**
- * The page: template picker, parameter panel, preview, DFM panel, change log.
+ * The page: RFQ container, template picker, parameter panel, preview, DFM panel,
+ * history panel.
  *
- * The structure exists to make the guardrails visible in the UI:
+ * Four things must be visible and must not blur into each other:
  *
- *  - the preview area says "loading" while a derivation runs and shows a spinner
- *    over *nothing*, never the previous model;
- *  - on failure it shows the server's reason and keeps the canvas empty;
- *  - the envelope is labelled as an axis-aligned bounding box wherever it is
- *    shown (ADR-0020);
- *  - violations are worded as "below the suggested value", never as failures
- *    (ADR-0021).
+ *  - the RFQ is commercial data, the intent record is the design (ADR-0024), and
+ *    the RFQ panel says out loud which design belongs to this RFQ;
+ *  - the parameter panel lists *every* parameter the template declares, each
+ *    with its label, meaning, type, legal range and unit, and each one editable;
+ *  - a row's input shows the recorded value, with the user's draft beside it, so
+ *    a number on screen is never a number the design does not have;
+ *  - the history panel shows the log the design actually has — channel, cost in
+ *    grams, milestones, and a way back to any earlier position.
+ *
+ * Everything decided here is formatting and wiring; the decisions themselves are
+ * in `parameterPanel.ts` / `historyPanel.ts` / `dfmPresentation.ts` /
+ * `previewState.ts` / `rfqView.ts`, which are the only places with tests.
  */
 
 import {
@@ -25,22 +31,8 @@ import {
   redo as redoRecord,
   replayTo,
   undo as undoRecord,
-  type ParameterSpec,
   type Revision,
-  type Template,
 } from "./api";
-import {
-  canRedo,
-  canUndo,
-  emptyHistory,
-  historyFromServer,
-  isViewingHistory,
-  latestPosition,
-  replayTarget,
-  selectedEntry,
-  withSelection,
-  type HistoryPanel,
-} from "./historyPanel";
 import {
   activeHighlightMaterials,
   geometryCheck,
@@ -48,8 +40,44 @@ import {
   violationRows,
   type ViolationRow,
 } from "./dfmPresentation";
-import { empty, failed, startLoading, succeeded, visibleModel, type PreviewState } from "./previewState";
-import { fromServer as rfqFromServer, summarise, type RfqReadModel } from "./rfqView";
+import {
+  canRedo,
+  canUndo,
+  emptyHistory,
+  isViewingHistory,
+  latestPosition,
+  refreshed,
+  replayTarget,
+  selectedEntry,
+  withSelection,
+  type HistoryPanel,
+} from "./historyPanel";
+import {
+  acknowledgeConflict,
+  applied,
+  beginEdit,
+  cancelEdit,
+  conflictNotice,
+  emptyPanel,
+  opened,
+  refused,
+  rows,
+  sending,
+  shouldSend,
+  submitEdit,
+  type PanelState,
+  type Row,
+  type Template,
+} from "./parameterPanel";
+import {
+  empty,
+  failed,
+  startLoading,
+  succeeded,
+  visibleModel,
+  type PreviewState,
+} from "./previewState";
+import { fromServer, summarise, type RfqReadModel } from "./rfqView";
 import { createViewer, type Viewer } from "./viewer";
 
 const root = document.querySelector<HTMLDivElement>("#app");
@@ -58,7 +86,7 @@ if (!root) throw new Error("#app missing");
 root.innerHTML = `
   <header class="bar">
     <h1>概念模型</h1>
-    <p class="sub">改一个参数,服务端就重新推导一次几何。</p>
+    <p class="sub">RFQ 记客户与材料,意图记录记设计;参数与自然语言改的是同一份意图记录。</p>
   </header>
 
   <main class="layout">
@@ -102,8 +130,10 @@ root.innerHTML = `
     <section class="panel parameters" aria-label="参数">
       <h2>参数</h2>
       <p id="template-name" class="hint"></p>
-      <form id="parameter-form" class="parameter-form"></form>
+      <p id="pending-note" class="pending-note" hidden></p>
+      <div id="conflict" class="conflict" role="alert" hidden></div>
       <p id="parameter-error" class="error" role="alert" hidden></p>
+      <div id="parameter-list" class="parameter-list"></div>
     </section>
 
     <section class="panel preview" aria-label="3D 预览">
@@ -143,8 +173,10 @@ root.innerHTML = `
 
 const templatesEl = must<HTMLDivElement>("#templates");
 const templateNameEl = must<HTMLParagraphElement>("#template-name");
-const formEl = must<HTMLFormElement>("#parameter-form");
+const pendingNoteEl = must<HTMLParagraphElement>("#pending-note");
+const conflictEl = must<HTMLDivElement>("#conflict");
 const parameterErrorEl = must<HTMLParagraphElement>("#parameter-error");
+const parameterListEl = must<HTMLDivElement>("#parameter-list");
 const previewStatusEl = must<HTMLSpanElement>("#preview-status");
 const overlayEl = must<HTMLDivElement>("#preview-overlay");
 const measurementsEl = must<HTMLDListElement>("#measurements");
@@ -165,22 +197,46 @@ const unmetEl = must<HTMLUListElement>("#unmet-requirements");
 const unmetFormEl = must<HTMLFormElement>("#unmet-form");
 
 let viewer: Viewer | null = null;
-let template: Template | null = null;
-let revision: Revision | null = null;
-let rfq: RfqReadModel | null = null;
+/** The parameter panel: the record's numbers, the user's drafts, its refusals. */
+let panel: PanelState = emptyPanel();
 let preview: PreviewState = empty();
-/** The history panel's state; the log is the truth, this is its view. */
+/** The log as a panel: what exists, where it came from, which position is shown. */
 let history: HistoryPanel = emptyHistory();
-/** The revision the panel is currently showing, which may be a past one. */
-let shown: Revision | null = null;
-let inFlight = 0;
+/**
+ * The record's *latest* revision.
+ *
+ * Deliberately not overwritten by a replay: while the user is looking at an
+ * earlier position, undo/redo and "back to latest" still address the record's
+ * head, and a replayed position must never be mistaken for it.
+ */
+let latest: Revision | null = null;
+let rfq: RfqReadModel | null = null;
 /** Which violation row the user picked; drives the patch lit up in the model. */
 let selectedViolation: string | null = null;
+/**
+ * The tail of the request queue.
+ *
+ * The engine holds one design and the server builds one revision at a time
+ * (ADR-0009), so edits are serialised here rather than fired in parallel: two
+ * edits typed in quick succession must both reach the record, in order, or the
+ * panel would show a number the record does not contain.
+ */
+let queue: Promise<void> = Promise.resolve();
 
 function must<T extends Element>(selector: string): T {
   const found = document.querySelector<T>(selector);
   if (!found) throw new Error(`${selector} missing`);
   return found;
+}
+
+// -- render ---------------------------------------------------------------
+
+function renderAll(): void {
+  renderPreview();
+  renderRfq();
+  renderParameters();
+  renderConflict();
+  renderHistory();
 }
 
 function setPreview(next: PreviewState): void {
@@ -247,12 +303,13 @@ async function saveCustomer(): Promise<void> {
 
   rfqErrorEl.hidden = true;
   try {
-    rfq = rfqFromServer(await editCustomer(rfq.rfqId, fields));
+    rfq = fromServer(await editCustomer(rfq.rfqId, fields));
     renderRfq();
   } catch (error) {
-    const failure = error instanceof ApiFailure
-      ? error.failure
-      : { kind: "network", message: (error as Error).message };
+    const failure =
+      error instanceof ApiFailure
+        ? error.failure
+        : { kind: "network", message: (error as Error).message };
     rfqErrorEl.hidden = false;
     rfqErrorEl.textContent = failure.message;
     renderRfq();
@@ -268,14 +325,15 @@ async function addUnmet(): Promise<void> {
 
   rfqErrorEl.hidden = true;
   try {
-    rfq = rfqFromServer(await addUnmetRequirement(rfq.rfqId, { text }));
+    rfq = fromServer(await addUnmetRequirement(rfq.rfqId, { text }));
     unmetFormEl.reset();
     renderRfq();
     // The design did not change, so the change log is deliberately not reloaded.
   } catch (error) {
-    const failure = error instanceof ApiFailure
-      ? error.failure
-      : { kind: "network", message: (error as Error).message };
+    const failure =
+      error instanceof ApiFailure
+        ? error.failure
+        : { kind: "network", message: (error as Error).message };
     rfqErrorEl.hidden = false;
     rfqErrorEl.textContent = failure.message;
   }
@@ -308,6 +366,8 @@ function renderPreview(): void {
       overlayEl.append(detail);
     }
   } else if (preview.status === "ready") {
+    // A replayed position must not read as "the latest": the same number in the
+    // same place would let a user mistake history for the current design.
     previewStatusEl.textContent = isViewingHistory(history)
       ? `正在查看第 ${preview.revision} 条之后的状态(非最新)`
       : `已更新到第 ${preview.revision} 版`;
@@ -326,9 +386,10 @@ function renderPreview(): void {
     // Show, then apply the current pick: the highlight lives in the GLB's
     // material names, so it can only be applied once the mesh is loaded.
     void viewer.show(url).then(applyHighlight).catch((error: unknown) => {
-      const failure = error instanceof ApiFailure
-        ? error.failure
-        : { kind: "preview_load", message: "预览加载失败" };
+      const failure =
+        error instanceof ApiFailure
+          ? error.failure
+          : { kind: "preview_load", message: "预览加载失败" };
       setPreview(failed(preview, failure, preview.status === "ready" ? preview.revision : null));
     });
   } else {
@@ -349,194 +410,203 @@ function renderCheckStatus(): void {
   dfmCheckEl.dataset.phase = status.phase;
 }
 
-function describeRange(spec: ParameterSpec): string {
-  if (spec.values?.length) return spec.values.join(" / ");
-  if (spec.min !== undefined && spec.max !== undefined) {
-    return `${spec.min}–${spec.max} ${spec.unit}`;
+function renderParameters(): void {
+  const template = panel.template;
+  const viewingPast = isViewingHistory(history);
+  templateNameEl.textContent = template
+    ? viewingPast
+      ? `${template.name} · 正在查看第 ${panel.revision} 条之后的状态(只读)`
+      : `${template.name} · 模板版本 ${template.version}`
+    : "";
+
+  const pending = panel.pending;
+  pendingNoteEl.hidden = pending === null;
+  if (pending !== null) {
+    pendingNoteEl.textContent = `第 ${pending} 版正在推导,面板显示的是第 ${panel.revision} 版的实际数值。`;
   }
-  return spec.unit;
+
+  parameterListEl.innerHTML = "";
+  for (const row of rows(panel)) {
+    parameterListEl.append(parameterRow(row));
+  }
 }
 
-function renderParameters(): void {
-  if (!template || !shown) {
-    formEl.innerHTML = "";
-    return;
-  }
+/**
+ * One parameter, with everything a semi-professional needs to trust the number:
+ * the template's own word for it, what it means, the value the record holds, the
+ * legal range, and — when it was not accepted — why.
+ */
+function parameterRow(row: Row): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "parameter";
 
+  const head = document.createElement("div");
+  head.className = "parameter-head";
+  const name = document.createElement("span");
+  name.className = "parameter-name";
+  name.textContent = row.label;
+  const id = document.createElement("span");
+  id.className = "parameter-id";
+  id.textContent = row.name;
+  head.append(name, id);
+
+  const meaning = document.createElement("p");
+  meaning.className = "parameter-meaning";
+  meaning.textContent = row.meaning;
+
+  const field = document.createElement("div");
+  field.className = "parameter-field";
+
+  const inputId = `param-${row.name}`;
+  let control: HTMLInputElement | HTMLSelectElement;
+
+  // Editing while looking at a past revision would silently fork the record, so
+  // the panel states the rule instead of quietly doing something surprising.
   const viewingPast = isViewingHistory(history);
-  templateNameEl.textContent = viewingPast
-    ? `${template.name} · 正在查看第 ${shown.revision} 条之后的状态(只读)`
-    : `${template.name} · 模板版本 ${template.version}`;
-  formEl.innerHTML = "";
 
-  for (const spec of template.parameters) {
-    const id = `param-${spec.name}`;
-    const label = document.createElement("label");
-    label.htmlFor = id;
-    label.className = "parameter";
-
-    const name = document.createElement("span");
-    name.className = "parameter-name";
-    name.textContent = spec.name;
-
+  if (row.values?.length) {
+    const select = document.createElement("select");
+    select.id = inputId;
+    select.name = row.name;
+    for (const option of row.values) {
+      const element = document.createElement("option");
+      element.value = option;
+      element.textContent = option;
+      select.append(element);
+    }
+    select.value = row.value;
+    select.disabled = viewingPast;
+    select.addEventListener("change", () => void commit(row.name, select.value));
+    control = select;
+  } else {
     const input = document.createElement("input");
-    input.id = id;
-    input.name = spec.name;
-    input.value = shown.parameters[spec.name] ?? "";
+    input.id = inputId;
+    input.name = row.name;
+    input.value = row.draft || row.value;
     input.autocomplete = "off";
     input.spellcheck = false;
-    // Editing while looking at a past revision would silently fork the record,
-    // so the panel states the rule instead of quietly doing something surprising.
+    input.inputMode = "decimal";
     input.disabled = viewingPast;
-    input.addEventListener("change", () => void commit(spec.name, input.value));
-
-    const hint = document.createElement("span");
-    hint.className = "parameter-hint";
-    hint.textContent = describeRange(spec);
-
-    label.append(name, input, hint);
-    formEl.append(label);
-  }
-}
-
-async function commit(name: string, value: string): Promise<void> {
-  if (!revision) return;
-
-  parameterErrorEl.hidden = true;
-  inFlight += 1;
-  setPreview(startLoading(preview, revision.revision + 1));
-
-  try {
-    const next = await changeParameters(revision.record_id, { [name]: value });
-    revision = next;
-    showRevision(next);
-    await refreshHistory(next.record_id);
-  } catch (error) {
-    // The form must go back to the value that actually exists, so it never shows
-    // a number the design does not have.
-    reportFailure(error, revision.revision + 1);
-  } finally {
-    inFlight -= 1;
-  }
-}
-
-function renderDetails(current: Revision): void {
-  const { bom } = current;
-  measurementsEl.innerHTML = "";
-  const rows: [string, string][] = [
-    ["包络(轴对齐包围盒)", `${bom.envelope_mm.x} × ${bom.envelope_mm.y} × ${bom.envelope_mm.z} mm`],
-    ["体积", `${bom.volume_mm3.toFixed(2)} mm³`],
-    ["材料", bom.material_grade],
-    ["密度", bom.density_g_cm3 === null ? "未提供" : `${bom.density_g_cm3} g/cm³ (${bom.density_source})`],
-    ["重量", bom.mass_g === null ? "缺少密度,不可用" : `${bom.mass_g.toFixed(2)} g`],
-    ["引擎", current.engine_version],
-  ];
-  for (const [term, value] of rows) {
-    const dt = document.createElement("dt");
-    dt.textContent = term;
-    const dd = document.createElement("dd");
-    dd.textContent = value;
-    measurementsEl.append(dt, dd);
-  }
-}
-
-function renderViolations(current: Revision): void {
-  violationsEl.innerHTML = "";
-  selectedViolation = null;
-
-  if (current.violations.length === 0) {
-    // Wording is deliberate (ADR-0021): these are design boundaries being
-    // respected, not a passing grade.
-    dfmSummaryEl.textContent = "没有参数低于建议值。";
-    const emptyItem = document.createElement("li");
-    emptyItem.className = "violation none";
-    emptyItem.textContent = "壁厚与拔模角都在建议范围内。";
-    violationsEl.append(emptyItem);
-    return;
+    input.classList.toggle("dirty", row.draft !== "");
+    // Only on `change`, not on every keystroke: re-rendering mid-typing would
+    // steal focus and make a half-typed number look like a commit.
+    input.addEventListener("change", () => void commit(row.name, input.value));
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        void commit(row.name, input.value);
+      }
+      if (event.key === "Escape") {
+        panel = cancelEdit(panel, row.name);
+        renderParameters();
+      }
+    });
+    control = input;
   }
 
-  dfmSummaryEl.textContent =
-    `本设计有 ${current.violations.length} 处参数低于建议值,位置与改法见下。`;
-
-  const rows = violationRows(current.violations);
-  for (const row of rows) {
-    violationsEl.append(violationItem(row));
+  field.append(control);
+  if (row.unit) {
+    const unit = document.createElement("span");
+    unit.className = "parameter-unit";
+    unit.textContent = row.unit;
+    field.append(unit);
   }
+
+  const meta = document.createElement("div");
+  meta.className = "parameter-meta";
+  const range = document.createElement("span");
+  range.className = "tag";
+  range.textContent = `范围 ${row.range}`;
+  const type = document.createElement("span");
+  type.className = "tag";
+  type.textContent = `类型 ${row.type}`;
+  meta.append(range, type);
+
+  wrap.append(head, meaning, field, meta);
+
+  if (row.refusal) {
+    const refusal = document.createElement("p");
+    refusal.className = "parameter-refusal";
+    refusal.setAttribute("role", "alert");
+    // The message already names the legal range (both the local check and the
+    // server's refusal do), so it is never repeated here.
+    refusal.textContent = row.refusal.message;
+    wrap.append(refusal);
+  }
+
+  return wrap;
 }
 
 /**
- * One list row, selectable when — and only when — the model has a patch for it.
+ * The warning that the other channel wrote first (ADR-0008).
  *
- * A row with no patch (the draft rule judges a parameter) is still rendered, but
- * not made clickable: a button that highlights nothing teaches the user that
- * clicking is pointless.
+ * Nothing here decides which value is live — the server already applied the
+ * later write. The panel only has to say so, and say which change it overrode,
+ * because a user who cannot tell which number won will not trust either one.
  */
-function violationItem(row: ViolationRow): HTMLLIElement {
-  const item = document.createElement("li");
-  item.className = "violation";
-  item.dataset.violationId = row.id;
+function renderConflict(): void {
+  const notice = conflictNotice(panel);
+  conflictEl.hidden = notice === null;
+  if (!notice) return;
 
-  const head = document.createElement("button");
-  head.type = "button";
-  head.className = "violation-head";
-  head.textContent = row.summary;
+  conflictEl.innerHTML = "";
+  const head = document.createElement("div");
+  head.className = "conflict-head";
+  const title = document.createElement("strong");
+  title.textContent = "两条通道几乎同时改了这个设计:本次修改生效";
+  const dismiss = document.createElement("button");
+  dismiss.type = "button";
+  dismiss.textContent = "知道了";
+  dismiss.addEventListener("click", () => {
+    panel = acknowledgeConflict(panel);
+    renderConflict();
+  });
+  head.append(title, dismiss);
 
-  const detail = document.createElement("span");
-  detail.className = "violation-detail";
-  detail.textContent = row.detail;
+  const message = document.createElement("p");
+  message.textContent = notice.message;
 
-  const where = document.createElement("code");
-  where.textContent = row.location;
+  conflictEl.append(head, message);
 
-  item.append(head, detail, where);
-
-  if (row.highlighted) {
-    head.classList.add("locationable");
-    head.title = "在模型上指出位置";
-    head.addEventListener("click", () => pickViolation(row.id));
-  } else {
-    head.disabled = true;
-    item.dataset.highlight = "none";
-  }
-
-  return item;
-}
-
-/**
- * Pick a row: the list marks itself and the viewer lights the matching patch.
- *
- * Both directions use the same id and material name, so there is no mapping
- * table to drift — the string in the GLB is the string on the row.
- */
-function pickViolation(id: string): void {
-  selectedViolation = selectViolation(selectedViolation, id);
-  applyHighlight();
-  markSelectedRow();
-}
-
-function applyHighlight(): void {
-  if (!viewer) return;
-  const violations = preview.status === "ready" ? preview.violations : [];
-  viewer.highlight(activeHighlightMaterials(violations, selectedViolation));
-}
-
-function markSelectedRow(): void {
-  for (const item of violationsEl.querySelectorAll<HTMLLIElement>("li.violation")) {
-    const picked = item.dataset.violationId === selectedViolation;
-    item.classList.toggle("selected", picked);
-    const head = item.querySelector<HTMLButtonElement>("button.violation-head");
-    if (head && item.dataset.highlight !== "none") {
-      head.setAttribute("aria-pressed", String(picked));
+  if (notice.lines.length > 0) {
+    const list = document.createElement("ul");
+    for (const line of notice.lines) {
+      const item = document.createElement("li");
+      const changed = Object.entries(line.changed)
+        .map(([key, value]) => `${key} → ${value}`)
+        .join(",");
+      item.textContent = `第 ${line.sequence} 版(${line.source}):${changed}${
+        line.mass ? ` · 重量 ${line.mass}` : ""
+      }`;
+      list.append(item);
     }
+    conflictEl.append(list);
+  }
+}
+
+/** Read the container again, so its "N 条变更 · 第 M 版" line keeps up with the record. */
+async function refreshRfq(recordId: string): Promise<void> {
+  try {
+    rfq = fromServer(await fetchRfq(recordId));
+    renderRfq();
+  } catch {
+    // The RFQ line is a label, not the design: a stale one is better than
+    // wiping the panel over a commercial-only read.
   }
 }
 
 async function refreshHistory(recordId: string): Promise<void> {
-  const payload = await fetchHistory(recordId);
-  history = historyFromServer(payload);
+  history = refreshed(history, await fetchHistory(recordId));
   renderHistory();
 }
 
+/**
+ * The history panel: every line of the record, where it came from, what it cost,
+ * and a way back to any position.
+ *
+ * The log is the truth and this is its view, so nothing here decides what is
+ * undoable — `canUndo` / `canRedo` report what the server recovered by replaying.
+ */
 function renderHistory(): void {
   changesEl.innerHTML = "";
 
@@ -633,93 +703,275 @@ function formatMass(value: number | null): string {
   return value === null ? "不可用" : `${value.toFixed(2)} g`;
 }
 
-async function jumpTo(position: number): Promise<void> {
-  if (!revision) return;
-
-  history = withSelection(history, position);
-  const target = replayTarget(history);
-  if (target === null) return;
-
-  inFlight += 1;
-  setPreview(startLoading(preview, target));
-  try {
-    const past = await replayTo(revision.record_id, target);
-    showRevision(past);
-    renderHistory();
-  } catch (error) {
-    reportFailure(error, target);
-  } finally {
-    inFlight -= 1;
+function renderDetails(current: Revision): void {
+  const { bom } = current;
+  measurementsEl.innerHTML = "";
+  const entries: [string, string][] = [
+    ["包络(轴对齐包围盒)", `${bom.envelope_mm.x} × ${bom.envelope_mm.y} × ${bom.envelope_mm.z} mm`],
+    ["体积", `${bom.volume_mm3.toFixed(2)} mm³`],
+    ["材料", bom.material_grade],
+    [
+      "密度",
+      bom.density_g_cm3 === null
+        ? "未提供"
+        : `${bom.density_g_cm3} g/cm³ (${bom.density_source})`,
+    ],
+    ["重量", bom.mass_g === null ? "缺少密度,不可用" : `${bom.mass_g.toFixed(2)} g`],
+    ["引擎", current.engine_version],
+  ];
+  for (const [term, value] of entries) {
+    const dt = document.createElement("dt");
+    dt.textContent = term;
+    const dd = document.createElement("dd");
+    dd.textContent = value;
+    measurementsEl.append(dt, dd);
   }
 }
 
-async function backToLatest(): Promise<void> {
-  if (!revision) return;
-  const latest = latestPosition(history);
-  if (latest === null) return;
-  await jumpTo(latest);
+function renderViolations(current: Revision): void {
+  violationsEl.innerHTML = "";
+  selectedViolation = null;
+
+  if (current.violations.length === 0) {
+    // Wording is deliberate (ADR-0021): these are design boundaries being
+    // respected, not a passing grade.
+    dfmSummaryEl.textContent = "没有参数低于建议值。";
+    const emptyItem = document.createElement("li");
+    emptyItem.className = "violation none";
+    emptyItem.textContent = "壁厚与拔模角都在建议范围内。";
+    violationsEl.append(emptyItem);
+    return;
+  }
+
+  dfmSummaryEl.textContent =
+    `本设计有 ${current.violations.length} 处参数低于建议值,位置与改法见下。`;
+
+  // `violationRows` shadows nothing here, but naming the result `rows` would
+  // collide with the panel's own row builder, so the two stay distinct.
+  for (const row of violationRows(current.violations)) {
+    violationsEl.append(violationItem(row));
+  }
+}
+
+/**
+ * One list row, selectable when — and only when — the model has a patch for it.
+ *
+ * A row with no patch (the draft rule judges a parameter) is still rendered, but
+ * not made clickable: a button that highlights nothing teaches the user that
+ * clicking is pointless.
+ */
+function violationItem(row: ViolationRow): HTMLLIElement {
+  const item = document.createElement("li");
+  item.className = "violation";
+  item.dataset.violationId = row.id;
+
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "violation-head";
+  head.textContent = row.summary;
+
+  const detail = document.createElement("span");
+  detail.className = "violation-detail";
+  detail.textContent = row.detail;
+
+  const where = document.createElement("code");
+  where.textContent = row.location;
+
+  item.append(head, detail, where);
+
+  if (row.highlighted) {
+    head.classList.add("locationable");
+    head.title = "在模型上指出位置";
+    head.addEventListener("click", () => pickViolation(row.id));
+  } else {
+    head.disabled = true;
+    item.dataset.highlight = "none";
+  }
+
+  return item;
+}
+
+/**
+ * Pick a row: the list marks itself and the viewer lights the matching patch.
+ *
+ * Both directions use the same id and material name, so there is no mapping
+ * table to drift — the string in the GLB is the string on the row.
+ */
+function pickViolation(id: string): void {
+  selectedViolation = selectViolation(selectedViolation, id);
+  applyHighlight();
+  markSelectedRow();
+}
+
+function applyHighlight(): void {
+  if (!viewer) return;
+  const violations = preview.status === "ready" ? preview.violations : [];
+  viewer.highlight(activeHighlightMaterials(violations, selectedViolation));
+}
+
+function markSelectedRow(): void {
+  for (const item of violationsEl.querySelectorAll<HTMLLIElement>("li.violation")) {
+    const picked = item.dataset.violationId === selectedViolation;
+    item.classList.toggle("selected", picked);
+    const head = item.querySelector<HTMLButtonElement>("button.violation-head");
+    if (head && item.dataset.highlight !== "none") {
+      head.setAttribute("aria-pressed", String(picked));
+    }
+  }
+}
+
+// -- actions --------------------------------------------------------------
+
+async function commit(name: string, value: string): Promise<void> {
+  // The same commit can arrive twice (`change` then Enter, for instance).
+  // `shouldSend` is what keeps one edit from reaching the record twice — and
+  // from appending a change nobody made.
+  if (!shouldSend(panel, name, value)) return;
+
+  // Serialised: this edit is queued behind whatever is already building, so a
+  // quick second edit is not dropped and the record receives both in order.
+  const run = queue.then(() => sendEdit(name, value));
+  queue = run.catch(() => undefined);
+  await run;
+}
+
+async function sendEdit(name: string, value: string): Promise<void> {
+  panel = beginEdit(panel, name, value);
+  const request = submitEdit(panel, name);
+  if (!request) {
+    // Refused locally: the range is already on the row, nothing was sent, and
+    // the record is untouched.
+    renderParameters();
+    return;
+  }
+
+  panel = sending(panel);
+  setPreview(startLoading(preview, panel.pending));
+  renderParameters();
+
+  try {
+    const updated = await changeParameters(request);
+    latest = updated;
+    panel = applied(panel, updated);
+    present(updated);
+    await refreshHistory(updated.record_id);
+    await refreshRfq(updated.record_id);
+    renderAll();
+  } catch (error) {
+    const failure =
+      error instanceof ApiFailure
+        ? error.failure
+        : { kind: "network", message: (error as Error).message };
+    // The panel must go back to the value that actually exists, so the row never
+    // keeps showing a number the record does not have.
+    panel = refused(panel, failure);
+    setPreview(failed(preview, failure, panel.revision + 1));
+    renderAll();
+  }
+}
+
+/**
+ * Adopt a revision wholesale: it is the state the record replays to.
+ *
+ * Replay is a *deliberate* jump to a past position, so unlike a late reply it is
+ * allowed to move the panel backwards; `history` is what marks the panel
+ * read-only while it is showing anything but the head.
+ */
+function adopt(revision: Revision): PanelState {
+  const template = panel.template;
+  return template ? opened(panel, template, revision) : panel;
 }
 
 /** Render a revision — current or replayed — as the design on screen. */
-function showRevision(next: Revision): void {
-  shown = next;
-  setPreview(succeeded(preview, {
-    revision: next.revision,
-    glbUrl: next.glb_url,
-    envelopeMm: next.envelope_mm,
-    // The geometry-tier violations travel with the revision being shown, so a
-    // replayed position highlights its own thin walls, not the latest one's.
-    violations: next.violations,
-  }));
-  renderParameters();
-  renderDetails(next);
-  renderViolations(next);
+function present(revision: Revision): void {
+  setPreview(
+    succeeded(preview, {
+      revision: revision.revision,
+      glbUrl: revision.glb_url,
+      envelopeMm: revision.envelope_mm,
+      // The geometry-tier violations travel with the revision being shown, so a
+      // replayed position highlights its own thin walls, not the latest one's.
+      violations: revision.violations,
+    }),
+  );
+  renderDetails(revision);
+  renderViolations(revision);
 }
 
 function reportFailure(error: unknown, attemptedRevision: number | null): void {
-  const failure = error instanceof ApiFailure
-    ? error.failure
-    : { kind: "network", message: (error as Error).message };
+  const failure =
+    error instanceof ApiFailure
+      ? error.failure
+      : { kind: "network", message: (error as Error).message };
   setPreview(failed(preview, failure, attemptedRevision));
   parameterErrorEl.hidden = false;
   parameterErrorEl.textContent = failure.message;
   renderParameters();
 }
 
-async function performUndo(): Promise<void> {
-  if (!revision) return;
-  inFlight += 1;
-  setPreview(startLoading(preview, revision.revision + 1));
+async function jumpTo(position: number): Promise<void> {
+  if (!latest) return;
+
+  history = withSelection(history, position);
+  const target = replayTarget(history);
+  if (target === null) return;
+
+  setPreview(startLoading(preview, target));
   try {
-    const next = await undoRecord(revision.record_id);
-    revision = next;
-    showRevision(next);
-    await refreshHistory(next.record_id);
+    const past = await replayTo(latest.record_id, target);
+    // `latest` is deliberately left alone: the record's head did not move.
+    panel = adopt(past);
+    present(past);
+    renderParameters();
+    renderHistory();
   } catch (error) {
-    reportFailure(error, revision.revision + 1);
-  } finally {
-    inFlight -= 1;
+    reportFailure(error, target);
+  }
+}
+
+async function backToLatest(): Promise<void> {
+  if (!latest) return;
+  const head = latestPosition(history);
+  if (head === null) return;
+  await jumpTo(head);
+}
+
+async function performUndo(): Promise<void> {
+  if (!latest) return;
+  const recordId = latest.record_id;
+  setPreview(startLoading(preview, latest.revision + 1));
+  try {
+    const next = await undoRecord(recordId);
+    latest = next;
+    panel = adopt(next);
+    present(next);
+    renderParameters();
+    await refreshHistory(recordId);
+    await refreshRfq(recordId);
+  } catch (error) {
+    reportFailure(error, latest.revision + 1);
   }
 }
 
 async function performRedo(): Promise<void> {
-  if (!revision) return;
-  inFlight += 1;
-  setPreview(startLoading(preview, revision.revision + 1));
+  if (!latest) return;
+  const recordId = latest.record_id;
+  setPreview(startLoading(preview, latest.revision + 1));
   try {
-    const next = await redoRecord(revision.record_id);
-    revision = next;
-    showRevision(next);
-    await refreshHistory(next.record_id);
+    const next = await redoRecord(recordId);
+    latest = next;
+    panel = adopt(next);
+    present(next);
+    renderParameters();
+    await refreshHistory(recordId);
+    await refreshRfq(recordId);
   } catch (error) {
-    reportFailure(error, revision.revision + 1);
-  } finally {
-    inFlight -= 1;
+    reportFailure(error, latest.revision + 1);
   }
 }
 
 async function markMilestone(): Promise<void> {
-  if (!revision) return;
+  if (!latest) return;
   const label = window.prompt("给这个方案起个名字(在历史里用来定位):");
   if (label === null) return;
   const trimmed = label.trim();
@@ -729,47 +981,54 @@ async function markMilestone(): Promise<void> {
     return;
   }
 
-  inFlight += 1;
+  const recordId = latest.record_id;
   try {
-    const next = await addMilestone(revision.record_id, trimmed);
-    revision = next;
-    showRevision(next);
-    await refreshHistory(next.record_id);
+    const next = await addMilestone(recordId, trimmed);
+    latest = next;
+    panel = adopt(next);
+    present(next);
+    renderParameters();
+    await refreshHistory(recordId);
+    await refreshRfq(recordId);
   } catch (error) {
-    reportFailure(error, revision.revision + 1);
-  } finally {
-    inFlight -= 1;
+    reportFailure(error, latest.revision + 1);
   }
 }
 
 async function openTemplate(chosen: Template): Promise<void> {
-  template = chosen;
-  parameterErrorEl.hidden = true;
+  // A new design: drafts, refusals, a conflict notice, the log and the preview
+  // all belong to the old one and must not leak into this part family.
+  panel = emptyPanel();
+  history = emptyHistory();
+  latest = null;
+  rfq = null;
+  selectedViolation = null;
   rfqErrorEl.hidden = true;
-  formEl.innerHTML = "";
+  parameterErrorEl.hidden = true;
   measurementsEl.innerHTML = "";
   violationsEl.innerHTML = "";
-  changesEl.innerHTML = "";
   logHintEl.textContent = "";
-  revision = null;
-  shown = null;
-  rfq = null;
-  history = emptyHistory();
   renderHistory();
+  renderAll();
   setPreview(startLoading(preview, 1));
 
   try {
     // Create through the design route: it makes the RFQ and its one design in
-    // the same directory (ADR-0024), and unlike `POST /api/rfqs` it does not
+    // the same call (ADR-0024) and answers with the design itself, so the first
+    // revision is on screen without a second derivation.  It also does not
     // require a customer name before the user has typed one — the RFQ panel
-    // fills that in afterwards.
+    // fills that in afterwards, and an *unnamed* customer is the only shape that
+    // works: supplying `customer: {name: ""}` is treated as a claim and refused,
+    // which used to fail the whole creation and leave the user with no design.
     const created = await createRecord(chosen.id);
-    const r = await fetchRfq(created.record_id);
-    rfq = rfqFromServer(r);
-    revision = created;
+    const document = await fetchRfq(created.record_id);
+    rfq = fromServer(document);
+    latest = created;
+    panel = opened(panel, chosen, created);
     renderRfq();
-    showRevision(created);
+    present(created);
     await refreshHistory(created.record_id);
+    renderAll();
   } catch (error) {
     reportFailure(error, 1);
   }
@@ -796,6 +1055,8 @@ async function bootstrap(): Promise<void> {
     void addUnmet();
   });
 
+  renderAll();
+
   try {
     const templates = await fetchTemplates();
     templatesEl.innerHTML = "";
@@ -804,6 +1065,9 @@ async function bootstrap(): Promise<void> {
       button.type = "button";
       button.className = "template";
       button.textContent = entry.name;
+      const meta = document.createElement("small");
+      meta.textContent = `${entry.parameters.length} 个参数 · ${entry.id}`;
+      button.append(meta);
       button.addEventListener("click", () => {
         templatesEl.querySelectorAll(".template").forEach((node) => {
           node.classList.toggle("active", node === button);
@@ -815,9 +1079,10 @@ async function bootstrap(): Promise<void> {
     const first = templatesEl.querySelector<HTMLButtonElement>(".template");
     if (first) first.click();
   } catch (error) {
-    const failure = error instanceof ApiFailure
-      ? error.failure
-      : { kind: "network", message: (error as Error).message };
+    const failure =
+      error instanceof ApiFailure
+        ? error.failure
+        : { kind: "network", message: (error as Error).message };
     setPreview(failed(preview, failure));
     templatesEl.innerHTML = "";
     const message = document.createElement("p");
@@ -829,8 +1094,9 @@ async function bootstrap(): Promise<void> {
 
 void bootstrap();
 
-// Keep the compiler honest about the state variable while making it visible in
-// dev tools: the UI never renders from anything but `preview` + `revision`.
+// Dev-tools view of the page's state: the DOM is a pure function of these.
+// `selectedViolation` rides along so the list→model link can be inspected
+// without guessing which row is lit.
 Object.defineProperty(window, "__aidc", {
-  get: () => ({ preview, revision, shown, history, inFlight }),
+  get: () => ({ panel, preview, history, latest, rfq, selectedViolation }),
 });

@@ -8,6 +8,7 @@ import {
   entryAt,
   historyFromServer,
   latestPosition,
+  refreshed,
   replayTarget,
   selectedEntry,
   withSelection,
@@ -196,5 +197,26 @@ describe("undo and redo availability", () => {
     expect(canUndo(panel)).toBe(false);
     expect(canRedo(panel)).toBe(false);
     expect(replayTarget(panel)).toBeNull();
+  });
+});
+
+describe("adopting a fresh read of the log", () => {
+  it("shows the lines the server just returned", () => {
+    const panel = refreshed(emptyHistory(), server);
+
+    expect(panel.rows.map((row) => row.position)).toEqual([1, 2, 3, 4]);
+  });
+
+  it("keeps what is on screen when a refresh returns fewer lines", () => {
+    // The record is append-only (ADR-0023): a shorter answer is a stale read,
+    // not a rollback.  Adopting it would make an undo or a milestone vanish
+    // from the panel while the file still contains it.
+    const shown = refreshed(emptyHistory(), server);
+    const stale = { ...server, entries: server.entries.slice(0, 2), latest_revision: 2 };
+
+    const after = refreshed(shown, stale);
+
+    expect(after.rows.map((row) => row.position)).toEqual([1, 2, 3, 4]);
+    expect(after).toBe(shown);
   });
 });

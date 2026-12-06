@@ -65,6 +65,36 @@ _STATUS_BY_KIND = {
     ErrorKind.CONFLICT: 409,
 }
 
+#: How a channel is spelled on the `/changes` payload.  The record keeps the
+#: token (ADR-0023: it is a stable field, not prose); the label is derived where
+#: it is shown, so adding a channel never rewrites history.  Unknown tokens fall
+#: back to themselves rather than being refused — a history line written by an
+#: older build must still render.
+#:
+#: `intent.CHANNEL_LABELS` says the same thing in the module that owns the
+#: record, and is what the history panel reads (`channel_label`).  The wording of
+#: the default line differs by one character (「模板默认值」 here, 「模板默认」 there)
+#: and both are kept: each panel was built against its own key, and quietly
+#: changing either would rewrite copy a test pins.  The *tokens* come from
+#: `intent`, so one channel cannot be spelled two ways inside this file.
+_SOURCE_LABELS = {
+    intent.SOURCE_TEMPLATE_SELECTED: "模板默认值",
+    intent.SOURCE_DIRECT_EDIT: "直接编辑",
+    intent.SOURCE_NL: "自然语言",
+}
+
+#: The channels a change may claim to come from.  Deliberately a closed set:
+#: a record whose provenance is "whatever the browser felt like" cannot answer
+#: "was this spoken or typed?".
+#:
+#: `natural_language` is accepted as an alias for `nl` because the two tickets
+#: that touch this channel were written in parallel and each picked a spelling.
+#: It is normalised on write, so the record only ever contains one token per
+#: channel (`intent.SOURCE_NL`) and history stays queryable.  The label the UI
+#: reads comes from `intent.channel_label`, so the wording is spelled once, in
+#: the module that owns the record (ADR-0019/0023).
+_CHANNEL_ALIASES = {"natural_language": intent.SOURCE_NL}
+
 _ENGINE_CHECKED: dict[str, str] = {}
 
 
@@ -112,6 +142,10 @@ class UnmetRequirementRequest(BaseModel):
 class ParameterChangeRequest(BaseModel):
     changes: dict[str, str] = Field(min_length=1)
     source_channel: str = intent.SOURCE_DIRECT_EDIT
+    #: The revision the panel was showing when the user typed.  Optional: a
+    #: caller that does not claim to have seen a specific revision cannot be
+    #: in conflict with what it never saw.
+    base_revision: int | None = None
 
 
 class MilestoneRequest(BaseModel):
@@ -233,7 +267,12 @@ def create_app() -> FastAPI:
         settings = get_settings()
         paths = _store(settings).get(record_id)
 
-        if request.source_channel not in intent.USER_SOURCES:
+        # One gate, not two: the alias is resolved first so `natural_language`
+        # and `nl` are the same channel everywhere below, and everything that is
+        # not a user-writable channel is refused with the set of names it could
+        # have used.
+        channel = _CHANNEL_ALIASES.get(request.source_channel, request.source_channel)
+        if channel not in intent.USER_SOURCES:
             raise DerivationFailure(
                 kind=ErrorKind.INVALID_PARAMETERS,
                 message=(
@@ -253,6 +292,14 @@ def create_app() -> FastAPI:
         changes = parameters.validate(template, request.changes)
         revised = {**current.parameters, **changes}
 
+        # ADR-0008: two channels write the same parameter set, the later write
+        # wins, and both writes stay in the record.  "Later" is decided by the
+        # server's own sequence, not by the browser's clock — the write that
+        # arrives second is the one that wins.  The panel's `base_revision` is
+        # only used to *notice* that something arrived in between; it never
+        # changes the outcome.
+        conflict = _conflict(paths.intent_file, request.base_revision, current.sequence)
+
         # Build first, append second. The log is append-only (ADR-0023), so a
         # change that never became geometry must not be written at all — there is
         # no "insert then delete" that keeps the history honest.
@@ -267,7 +314,7 @@ def create_app() -> FastAPI:
             engine_version=current.engine_version,
             parameters=revised,
             changed=changes,
-            source=request.source_channel,
+            source=channel,
         )
         derivation = _derive_entry(
             settings, paths, template, entry, material=rfq_document.material
@@ -275,9 +322,11 @@ def create_app() -> FastAPI:
         entry = _with_quality(entry, derivation)
         intent.append_entry(paths.intent_file, entry)
 
-        return _record_payload(
+        payload = _record_payload(
             paths, derivation, template, entry.sequence, entries=[*entries, entry]
         )
+        payload["conflict"] = conflict
+        return payload
 
     @app.get("/api/records/{record_id}/history")
     def history(record_id: str) -> dict[str, Any]:
@@ -431,7 +480,7 @@ def create_app() -> FastAPI:
         settings = get_settings()
         paths = _store(settings).get(record_id)
         entries = intent.read_changes(paths.intent_file)
-        return {"changes": [entry.as_dict() for entry in entries]}
+        return {"changes": [_change_payload(entry) for entry in entries]}
 
     @app.get("/api/records/{record_id}/preview/{filename}")
     def preview(record_id: str, filename: str):
@@ -694,6 +743,21 @@ def _record_payload(
     }
 
 
+def _change_payload(entry: intent.ChangeEntry) -> dict[str, Any]:
+    """One log line as the API spells it.
+
+    `entry.as_dict()` is the record's own vocabulary (`source_channel` plus the
+    `channel_label` the history panel reads), and `source_label` is added here
+    because the two endpoints that show a line — `/changes` and the conflict
+    notice — have always spelled the default channel 「模板默认值」.  Carrying
+    both keys means the browser reads one shape from either door instead of
+    discovering that two payloads describe the same line.
+    """
+    payload = entry.as_dict()
+    payload["source_label"] = _SOURCE_LABELS.get(entry.source, entry.source)
+    return payload
+
+
 def _history_pairs(
     entries: list[intent.ChangeEntry],
 ) -> list[tuple[intent.ChangeEntry, intent.ChangeEntry | None, str]]:
@@ -739,6 +803,45 @@ def _drop_last_line(path: Path) -> None:
     reintroducing the write-then-derive order without noticing the cost.
     """
     raise AssertionError("intent records are append-only; a failed change must never be written")
+
+
+def _conflict(
+    intent_file: Path, base_revision: int | None, actual_revision: int
+) -> dict[str, Any] | None:
+    """What the caller missed while it was typing, or `None`.
+
+    A conflict is reported, never resolved by refusing: the later write is
+    applied on top of the earlier one (ADR-0008).  The panel needs to be able to
+    say *which* change it just overwrote, so the lines the caller had not seen
+    are listed with their channel, their changed values and their mass — the
+    same three things the history panel shows.
+    """
+    if base_revision is None or base_revision >= actual_revision:
+        return None
+
+    missed = [
+        entry
+        for entry in intent.read_changes(intent_file)
+        if entry.sequence > base_revision
+    ]
+    if not missed:
+        return None
+
+    return {
+        "expected_revision": base_revision,
+        "actual_revision": actual_revision,
+        "superseded": [_change_payload(entry) for entry in missed],
+        "message": (
+            f"你手上的面板停在第 {base_revision} 版,记录已经到第 {actual_revision} 版:"
+            + ";".join(
+                f"第 {entry.sequence} 版({_SOURCE_LABELS.get(entry.source, entry.source)})把 "
+                + ", ".join(f"{name} 改成 {value}" for name, value in entry.changed.items())
+                for entry in missed
+            )
+            + "。本次修改按「后写入者生效」覆盖了它,两条变更都留在记录里。"
+        ),
+    }
+
 
 
 app = create_app()

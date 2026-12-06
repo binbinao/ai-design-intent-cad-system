@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   canAttach,
+  creationRequest,
   fromServer,
   refuseAnotherDesign,
   summarise,
@@ -115,5 +116,21 @@ describe("reading the server's RFQ payload", () => {
 
     // And it summarises without a further conversion step.
     expect(summarise(model).designLine).toContain("2 条变更");
+  });
+});
+
+describe("creating a container from the picker", () => {
+  it("asks for a container without inventing a customer", () => {
+    // Opening a part family is not the same act as naming a customer: the RFQ
+    // may legitimately start unnamed (the server allows it) and be filled in
+    // later. Sending a blank customer object would make the server refuse the
+    // whole creation, and the user would never see a design at all.
+    expect(creationRequest("bracket")).toEqual({ template_id: "bracket" });
+  });
+
+  it("does not send an empty customer name in any form", () => {
+    const body = creationRequest("housing");
+
+    expect(JSON.stringify(body)).not.toContain("customer");
   });
 });

@@ -120,6 +120,21 @@ export function latestPosition(panel: HistoryPanel): number | null {
   return panel.latest;
 }
 
+/**
+ * Adopt a freshly-read log, refusing to shrink.
+ *
+ * The record is append-only (ADR-0023), so a read that returns fewer lines than
+ * the panel already shows is a stale answer, not a rollback: adopting it would
+ * make an undo or a milestone disappear from the screen while the file still
+ * contains it.  This is the one rule the old `changeLog.received` carried and
+ * the history panel inherits now that it renders the log.
+ */
+export function refreshed(panel: HistoryPanel, payload: ServerHistory): HistoryPanel {
+  const next = historyFromServer(payload);
+  if (next.rows.length < panel.rows.length) return panel;
+  return next;
+}
+
 /** Choose a position to show; a position not in the log is ignored. */
 export function withSelection(panel: HistoryPanel, position: number): HistoryPanel {
   if (!panel.rows.some((row) => row.position === position)) return panel;

@@ -28,19 +28,32 @@ header.bar {
 header.bar h1 { margin: 0; font-size: 18px; letter-spacing: 0.04em; }
 header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 
+/* RFQ · 部件族 · 参数 · 预览 · DFM · 意图记录 */
 .layout {
   display: grid;
-  grid-template-columns: 260px 300px 1fr 300px;
-  grid-template-rows: minmax(520px, calc(100vh - 140px));
+  grid-template-columns: 250px 220px 340px 1fr 280px;
+  grid-template-rows: minmax(560px, calc(100vh - 140px)) 260px;
   gap: 14px;
   padding: 16px 20px 24px;
 }
-@media (max-width: 1280px) {
+.panel.rfq { grid-column: 1; grid-row: 1 / span 2; }
+.panel.templates { grid-column: 2; grid-row: 1 / span 2; }
+.panel.parameters { grid-column: 3; grid-row: 1 / span 2; }
+.panel.preview { grid-column: 4; grid-row: 1; }
+.panel.dfm { grid-column: 5; grid-row: 1; }
+.panel.log { grid-column: 4 / span 2; grid-row: 2; }
+
+@media (max-width: 1500px) {
   .layout {
-    grid-template-columns: 240px 280px 1fr;
-    grid-template-rows: minmax(480px, auto) auto;
+    grid-template-columns: 220px 200px 320px 1fr;
+    grid-template-rows: minmax(520px, auto) auto auto;
   }
-  .panel.log { grid-column: 1 / -1; }
+  .panel.rfq { grid-column: 1; grid-row: 1 / span 2; }
+  .panel.templates { grid-column: 2; grid-row: 1 / span 2; }
+  .panel.parameters { grid-column: 3; grid-row: 1 / span 2; }
+  .panel.preview { grid-column: 4; grid-row: 1; }
+  .panel.dfm { grid-column: 4; grid-row: 2; }
+  .panel.log { grid-column: 1 / -1; grid-row: 3; }
 }
 
 .panel {
@@ -60,7 +73,16 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   color: var(--muted);
   text-transform: uppercase;
 }
+.subhead {
+  margin: 16px 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
 .hint { margin: 0 0 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+
+/* -- templates ---------------------------------------------------------- */
 
 .template-list { display: flex; flex-direction: column; gap: 8px; }
 .template {
@@ -77,34 +99,119 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 }
 .template:hover { border-color: #3a4653; }
 .template.active { border-color: var(--accent); background: #1b2634; }
+.template small { display: block; color: var(--muted); font-size: 11px; margin-top: 4px; }
 
-.parameter-form { display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
-.parameter { display: grid; grid-template-columns: 1fr; gap: 4px; }
-.parameter-name { font-size: 12px; color: var(--muted); letter-spacing: 0.03em; }
-.parameter input {
-  width: 100%;
-  background: var(--panel-2);
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  color: var(--ink);
-  font: inherit;
-  font-variant-numeric: tabular-nums;
-  padding: 7px 9px;
-}
-.parameter input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+/* -- parameters --------------------------------------------------------- */
+
+.parameter-form { display: flex; flex-direction: column; gap: 10px; }
 .parameter-hint { font-size: 11px; color: #6f7c8a; }
 
-.preview { padding: 12px; }
-.preview-head { display: flex; align-items: baseline; justify-content: space-between; }
+.parameter-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  padding-right: 4px;
+  min-height: 0;
+}
+
+.parameter {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 4px;
+}
+.parameter-form .parameter { padding-bottom: 0; border-bottom: none; }
+
+.parameter-list .parameter {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.parameter-list .parameter:last-child { border-bottom: none; }
+
+.parameter-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.parameter-name { font-size: 13px; font-weight: 600; color: var(--ink); }
+.parameter-form .parameter-name { font-size: 12px; color: var(--muted); letter-spacing: 0.03em; }
+.parameter-id { color: var(--muted); font-size: 11px; font-family: ui-monospace, SFMono-Regular, monospace; }
+.parameter-meaning { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+
+.parameter-field { display: flex; align-items: center; gap: 8px; }
+.parameter-field input,
+.parameter-field select,
+.parameter-form input {
+  flex: 1;
+  min-width: 0;
+  background: var(--panel-2);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 7px 9px;
+  font-size: 13px;
+  font-family: inherit;
+}
+.parameter-field input:focus,
+.parameter-field select:focus,
+.parameter-form input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.parameter-field input.dirty { border-color: var(--warn); }
+.parameter-unit { color: var(--muted); font-size: 12px; min-width: 26px; }
+
+.parameter-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.parameter-meta .tag {
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 1px 6px;
+}
+
+.parameter-refusal {
+  margin: 2px 0 0;
+  color: var(--error);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* -- preview ------------------------------------------------------------ */
+
+.preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
 .preview-head h2 { margin-bottom: 8px; }
-.status { font-size: 12px; color: var(--muted); }
 .status[data-tone="loading"] { color: var(--accent); }
-.status[data-tone="ready"] { color: #6bd48f; }
+.status[data-tone="ready"] { color: var(--accent); }
 .status[data-tone="history"] { color: var(--warn); }
 .status[data-tone="error"] { color: var(--error); }
 
-.canvas-wrap { position: relative; flex: 1; min-height: 380px; border-radius: 9px; overflow: hidden; }
+.canvas-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 320px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #15181c;
+}
 #canvas { width: 100%; height: 100%; display: block; }
+
+/* `[hidden]` must win: a class-level `display` would otherwise keep the loading
+   overlay painted over the model forever, which is exactly the "old geometry
+   looks like new geometry" confusion this UI exists to prevent. The panel
+   rewrite dropped this rule while keeping `.overlay { display: flex }`, so it is
+   restored here — without it the overlay never hides again. */
+[hidden] { display: none !important; }
 
 .overlay {
   position: absolute;
@@ -117,16 +224,16 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   padding: 24px;
   text-align: center;
   background: rgba(14, 17, 20, 0.86);
-  backdrop-filter: blur(2px);
-  font-size: 13px;
   color: var(--ink);
+  font-size: 13px;
+  line-height: 1.6;
 }
-
-/* `[hidden]` must win: a class-level `display` would otherwise keep the loading
-   overlay painted over the model forever, which is exactly the "old geometry
-   looks like new geometry" confusion this UI exists to prevent. */
-[hidden] { display: none !important; }
-.overlay::before {
+.overlay.error { color: var(--error); }
+.overlay.error strong { color: var(--error); font-size: 14px; }
+.overlay.error span { color: var(--muted); font-size: 12px; }
+/* The loading overlay names the check that is running (#10) *and* has to read
+   as "working", not as a stuck frame; the error overlay has nothing to spin. */
+.overlay:not(.error)::before {
   content: "";
   width: 22px;
   height: 22px;
@@ -135,38 +242,80 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
 }
-.overlay.error { background: rgba(30, 14, 14, 0.92); }
-.overlay.error::before { display: none; }
-.overlay.error strong { color: var(--error); font-size: 14px; }
-.overlay.error span { color: #d6a2a0; font-size: 12px; max-width: 46ch; line-height: 1.5; }
-@keyframes spin { to { transform: rotate(360deg); } }
 
 .measurements {
   display: grid;
   grid-template-columns: auto 1fr;
-  gap: 4px 14px;
-  margin: 12px 4px 0;
+  gap: 5px 14px;
+  margin: 14px 0 0;
   font-size: 12px;
 }
 .measurements dt { color: var(--muted); }
 .measurements dd { margin: 0; font-variant-numeric: tabular-nums; }
 
-.violations { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
+/* -- DFM --------------------------------------------------------------- */
+
+.violations {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+}
 .violation {
-  background: var(--panel-2);
   border: 1px solid var(--line);
   border-left: 3px solid var(--warn);
   border-radius: 8px;
-  padding: 10px 12px;
+  padding: 9px 11px;
+  font-size: 12px;
+  line-height: 1.6;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 3px;
+}
+.violation.none { border-left-color: var(--line); color: var(--muted); }
+.violation strong { font-size: 12px; color: var(--warn); }
+.violation code { color: var(--muted); font-size: 11px; }
+
+/* -- log ---------------------------------------------------------------- */
+
+.changes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.change {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 9px 11px;
   font-size: 12px;
   line-height: 1.55;
 }
-.violation strong { font-size: 12px; color: var(--warn); }
-.violation code { color: var(--muted); font-size: 11px; }
-.violation.none { border-left-color: #3a4653; color: var(--muted); }
+/* Both renderers share this box: the change log writes `#3 · 直接编辑` inline,
+   the history panel writes `#3 / 直接编辑 / time` with the channel as a pill. */
+.change-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; color: var(--muted); font-size: 11px; }
+.change-source {
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 0 6px;
+  color: var(--ink);
+}
+.change-source[data-channel="direct_edit"] { border-color: #3c6ea8; color: #9ec5f7; }
+.change-source[data-channel="natural_language"],
+.change-source[data-channel="nl"] { border-color: #6b5a2f; color: #f0d29a; }
+.change-body { margin-top: 5px; }
+.change-body .name { color: var(--muted); }
+.change-meta { margin-top: 5px; color: #6f7c8a; font-size: 11px; }
+
+/* -- DFM violations ---------------------------------------------------- */
 
 /* The row head is a button so a locationable violation is reachable by keyboard. */
 .violation-head {
@@ -183,6 +332,11 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 .violation.selected { border-left-color: var(--warn); background: #2a1f1f; }
 .violation.selected .violation-head::after { content: " · 已在模型上标出"; font-weight: 400; color: var(--muted); }
 .violation-detail { font-size: 12px; line-height: 1.55; }
+
+/* The spinner is shared by the preview overlay and the check-status line; the
+   panel rewrite dropped the keyframes while the DFM ticket kept using them, so
+   it lives here next to its last consumer rather than being lost in the merge. */
+@keyframes spin { to { transform: rotate(360deg); } }
 
 /* The geometry-tier check's own state, separate from the preview's. */
 .check-status { margin: 0 0 10px; font-size: 12px; color: var(--muted); }
@@ -201,32 +355,91 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 .check-status[data-phase="done"] { color: #7dc08a; }
 .check-status[data-phase="failed"] { color: var(--error); }
 
-.changes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; font-size: 12px; }
-.change { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; }
-.change.selected { border-color: var(--accent, #4c8dff); background: rgba(76, 141, 255, 0.08); }
+/* -- conflict notice (#6: 双通道冲突提示) --------------------------------- */
+
+.conflict {
+  border: 1px solid var(--warn);
+  background: rgba(240, 180, 94, 0.09);
+  border-radius: 9px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.conflict-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.conflict-head strong { color: var(--warn); font-size: 12px; }
+.conflict p { margin: 6px 0 0; }
+.conflict ul { margin: 6px 0 0; padding-left: 18px; color: var(--muted); }
+.conflict button {
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+/* -- history panel (#5: 回放到任意点 / 撤销 / 重做 / 方案分界) ------------- */
+
+/* The base `.changes` / `.change` / `.change-head` / `.change-meta` rules live
+   above with the rest of the log panel; these are the pieces only the history
+   view emits, so the two renderers do not need two copies of the shared box. */
+.change.selected { border-color: var(--accent); background: rgba(110, 168, 254, 0.08); }
 .change.milestone { border-left: 3px solid #c9a227; }
-.change-head { display: flex; gap: 8px; align-items: baseline; color: var(--muted); font-size: 11px; }
 .change-position { color: #6f7c8a; font-variant-numeric: tabular-nums; }
-.change-channel { color: var(--text, #dbe3ea); border: 1px solid var(--line); border-radius: 999px; padding: 0 7px; font-size: 10px; }
+.change-channel {
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0 7px;
+  font-size: 10px;
+}
 .change-channel[data-channel="direct_edit"] { border-color: #3f6f8c; color: #8fc7e8; }
-.change-channel[data-channel="nl"] { border-color: #6a5a8c; color: #c3b0ec; }
+/* Both spellings: `nl` is what the record stores, `natural_language` is the
+   alias a client may send, and a line either way must colour the same. */
+.change-channel[data-channel="nl"],
+.change-channel[data-channel="natural_language"] { border-color: #6a5a8c; color: #c3b0ec; }
 .change-channel[data-channel="undo"],
 .change-channel[data-channel="redo"] { border-color: #7a5c3f; color: #e8c79f; }
 .change-channel[data-channel="milestone"] { border-color: #8c7a3f; color: #e8dc9f; }
 .change-time { margin-left: auto; }
-.change-body { margin: 4px 0; }
-.change-meta { color: #6f7c8a; font-size: 11px; }
 .change-meta.no-change { color: #5d6874; }
-.change-jump { margin-top: 6px; background: none; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font-size: 11px; padding: 2px 9px; cursor: pointer; }
-.change-jump:hover:not(:disabled) { border-color: var(--accent, #4c8dff); color: var(--text, #dbe3ea); }
+.change-jump {
+  margin-top: 6px;
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  padding: 2px 9px;
+  cursor: pointer;
+}
+.change-jump:hover:not(:disabled) { border-color: var(--accent); color: var(--ink); }
 .change-jump:disabled { opacity: 0.55; cursor: default; }
 
 .log-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .log-head h2 { margin: 0; }
 .log-actions { margin-left: auto; display: flex; gap: 6px; }
-.action { background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; color: var(--ink); font-size: 11px; padding: 4px 10px; cursor: pointer; }
+.action {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--ink);
+  font-size: 11px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
 .action:hover:not(:disabled) { border-color: var(--accent); }
 .action:disabled { opacity: 0.45; cursor: not-allowed; }
 .hint[data-tone="history"] { color: var(--warn); }
 
 .error { color: var(--error); font-size: 12px; margin: 10px 0 0; line-height: 1.5; }
+
+/* -- pending ----------------------------------------------------------- */
+
+.pending-note {
+  margin: 0 0 10px;
+  color: var(--warn);
+  font-size: 12px;
+}

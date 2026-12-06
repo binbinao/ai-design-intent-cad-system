@@ -1,36 +1,22 @@
 /**
- * The HTTP calls the UI makes, kept apart from the DOM.
+ * The HTTP calls the UI makes, kept apart from the DOM and from state logic.
  *
  * Everything here is plain fetch and JSON. No geometry is read, computed or
- * repaired on this side: the server sends a GLB and we hand it to three.js.
+ * repaired on this side: the server sends a GLB and we hand it to three.js
+ * (ADR-0013).
  */
 
+import type { ChangeLinePayload } from "./changeLog";
+import type { Applied, Template } from "./parameterPanel";
 import type { Failure, Violation } from "./previewState";
 import type { RfqRaw } from "./rfqView";
 
-export type ParameterSpec = {
-  name: string;
-  type: string;
-  unit: string;
-  default: number | string;
-  min?: number;
-  max?: number;
-  values?: string[];
-};
-
-export type Template = {
-  id: string;
-  name: string;
-  version: string;
-  parameters: ParameterSpec[];
-};
-
 /**
- * What the geometry-tier check measured, so the UI can explain its own copy.
+ * The one violation shape in the app, re-exported from `previewState`.
  *
- * Re-exported from `previewState` so there is exactly one violation shape in the
- * app: a second structural copy would be a place for the list and the model to
- * disagree about which material a row means.
+ * A second structural copy would be a place for the list and the model to
+ * disagree about which material a row means, so the DFM payload below is typed
+ * by the same shape the viewer highlights.
  */
 export type { Violation };
 
@@ -43,7 +29,12 @@ export type ThicknessBody = {
   thickest: { face: number | null; point: number[]; thickness: number };
 };
 
-/** What the geometry-tier check measured, so the UI can explain its own copy. */
+/**
+ * What the geometry-tier check measured, so the UI can explain its own copy.
+ *
+ * `highlighted` is the server's own record of which patches it painted into the
+ * GLB; the material name here is the string the viewer looks for.
+ */
 export type DfmReport = {
   thickness?: { bodies: ThicknessBody[] };
   thresholds?: { min_wall_mm: number; min_draft_deg: number };
@@ -60,17 +51,22 @@ export type Bom = {
   envelope_kind: string;
 };
 
-export type Revision = {
-  record_id: string;
-  revision: number;
+/**
+ * One revision of a design, as both the parameter panel and the history panel
+ * read it.
+ *
+ * `Applied` is the panel's own answer — `parameters`, `envelope_mm`, and the
+ * `conflict` it renders — and the extra keys are what replay and the milestone
+ * marker need from the same payload.  The server has always sent one shape for
+ * both, so spelling it once keeps a replayed revision and the latest one from
+ * being two different types.
+ */
+export type Revision = Applied & {
   /** True when this revision is the last line in the record. */
   is_latest: boolean;
   latest_revision: number;
   template: { id: string; version: string };
-  parameters: Record<string, string>;
-  glb_url: string;
   step_url: string;
-  envelope_mm: [number, number, number];
   volume_mm3: number;
   bom: Bom;
   violations: Violation[];
@@ -107,21 +103,10 @@ export type History = {
   entries: HistoryEntry[];
 };
 
-export type ChangeLine = {
-  sequence: number;
-  recorded_at: string;
-  source_channel: string;
-  template: { id: string; version: string };
-  engine_version: string;
-  changed: Record<string, string>;
-  parameters: Record<string, string>;
-  quality: Record<string, unknown>;
-};
-
 export class ApiFailure extends Error {
-  readonly failure: Failure;
+  readonly failure: Failure & { fields?: Record<string, string> };
 
-  constructor(failure: Failure) {
+  constructor(failure: Failure & { fields?: Record<string, string> }) {
     super(failure.message);
     this.failure = failure;
   }
@@ -133,10 +118,7 @@ async function readJson<T>(response: Response): Promise<T> {
     const failure: Failure =
       body && typeof body === "object" && "failure" in body
         ? (body as { failure: Failure }).failure
-        : {
-            kind: `http_${response.status}`,
-            message: `服务端返回 ${response.status}`,
-          };
+        : { kind: `http_${response.status}`, message: `服务端返回 ${response.status}` };
     throw new ApiFailure(failure);
   }
   return body as T;
@@ -156,26 +138,54 @@ export async function createRecord(templateId: string): Promise<Revision> {
   return readJson<Revision>(response);
 }
 
-export async function changeParameters(
-  recordId: string,
-  changes: Record<string, string>,
-): Promise<Revision> {
-  const response = await fetch(`/api/records/${recordId}/parameters`, {
+export async function changeParameters(request: {
+  record_id: string;
+  base_revision: number;
+  source_channel: string;
+  changes: Record<string, string>;
+}): Promise<Revision> {
+  const response = await fetch(`/api/records/${request.record_id}/parameters`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ changes, source_channel: "direct_edit" }),
+    body: JSON.stringify({
+      changes: request.changes,
+      source_channel: request.source_channel,
+      // Lets the server say what this write overrode. The outcome does not
+      // depend on it: the later write wins either way (ADR-0008).
+      base_revision: request.base_revision,
+    }),
   });
   return readJson<Revision>(response);
 }
 
+export async function fetchRevision(recordIdOrUrl: string): Promise<Revision> {
+  const url = recordIdOrUrl.startsWith("/") ? recordIdOrUrl : `/api/records/${recordIdOrUrl}`;
+  return readJson<Revision>(await fetch(url));
+}
+
+export async function fetchChanges(recordId: string): Promise<ChangeLinePayload[]> {
+  const body = await readJson<{ changes: ChangeLinePayload[] }>(
+    await fetch(`/api/records/${recordId}/changes`),
+  );
+  return body.changes;
+}
+
+// -- the RFQ container (ADR-0024): reads and writes that touch no geometry --
+
 export async function createRfq(
   templateId: string,
-  customer: { name: string; contact?: string; note?: string },
+  // Omitted when the customer is not known yet: the container is allowed to
+  // start unnamed, and supplying an empty name would be refused.
+  customer?: { name: string; contact?: string; note?: string },
 ): Promise<RfqRaw> {
   const response = await fetch("/api/rfqs", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ template_id: templateId, customer }),
+    body: JSON.stringify(
+      customer === undefined
+        ? { template_id: templateId }
+        : { template_id: templateId, customer },
+    ),
   });
   return readJson<RfqRaw>(response);
 }
@@ -216,18 +226,6 @@ export async function attachIntentRecord(rfqId: string, recordId: string): Promi
     body: JSON.stringify({ record_id: recordId }),
   });
   return readJson<RfqRaw>(response);
-}
-
-export async function fetchRevision(recordIdOrUrl: string): Promise<Revision> {
-  const url = recordIdOrUrl.startsWith("/") ? recordIdOrUrl : `/api/records/${recordIdOrUrl}`;
-  return readJson<Revision>(await fetch(url));
-}
-
-export async function fetchChanges(recordId: string): Promise<ChangeLine[]> {
-  const body = await readJson<{ changes: ChangeLine[] }>(
-    await fetch(`/api/records/${recordId}/changes`),
-  );
-  return body.changes;
 }
 
 export async function fetchHistory(recordId: string): Promise<History> {

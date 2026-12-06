@@ -132,3 +132,18 @@ export function refuseAnotherDesign(rfq: RfqReadModel, recordId: string): string
     `一个 RFQ 只有一条设计历史线;要改设计,请在这条历史线上继续修改。`
   );
 }
+
+/**
+ * The body `POST /api/rfqs` gets when a part family is opened from the picker.
+ *
+ * No `customer`: opening a template is not the act of naming a customer, and the
+ * container may legitimately start unnamed (the server allows it and the RFQ
+ * panel then reads "未填写客户"). Sending `customer: { name: "" }` looks
+ * equivalent but is not — the server treats a *supplied* customer as a claim and
+ * refuses an empty name, so the whole creation fails and the user never gets a
+ * design to edit. Leaving the field out is the only shape that means "not known
+ * yet".
+ */
+export function creationRequest(templateId: string): { template_id: string } {
+  return { template_id: templateId };
+}

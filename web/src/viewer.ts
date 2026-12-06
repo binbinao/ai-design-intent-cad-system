@@ -86,7 +86,9 @@ export function createViewer(canvas: HTMLCanvasElement): Viewer {
 
     controls.target.copy(center);
     const distance = radius * 2.1;
-    camera.position.copy(center).add(new THREE.Vector3(1, 0.75, 1).normalize().multiplyScalar(distance));
+    camera.position
+      .copy(center)
+      .add(new THREE.Vector3(1, 0.75, 1).normalize().multiplyScalar(distance));
     camera.near = Math.max(radius / 500, 0.1);
     camera.far = radius * 40;
     camera.updateProjectionMatrix();
