@@ -23,6 +23,7 @@ import {
   addMilestone,
   addUnmetRequirement,
   adoptFix,
+  applyMapping,
   changeParameters,
   createRecord,
   editCustomer,
@@ -30,6 +31,7 @@ import {
   fetchMaterials,
   fetchRfq,
   fetchTemplates,
+  previewMapping,
   redo as redoRecord,
   replayTo,
   setMaterial,
@@ -58,6 +60,23 @@ import {
   withSelection,
   type HistoryPanel,
 } from "./historyPanel";
+import {
+  canConfirm,
+  confirmFailed,
+  confirmRequest,
+  confirmSummary,
+  confirmed,
+  confirming,
+  dismissed,
+  emptyNl,
+  fromPreview,
+  keep,
+  mapping as beginMapping,
+  previewed,
+  previewFailed,
+  typing,
+  type NlPanel,
+} from "./nlMapping";
 import {
   acknowledgeConflict,
   applied,
@@ -207,6 +226,23 @@ root.innerHTML = `
       <ul id="violations" class="violations"></ul>
     </section>
 
+    <section class="panel nl" aria-label="自然语言改动">
+      <h2>自然语言改动</h2>
+      <p class="hint">
+        用一句中文说出想改什么,例如「把壁厚改成 3mm」。系统先把它解释成具体参数改动给你看,确认后才写进意图记录。
+      </p>
+      <form id="nl-form" class="parameter-form">
+        <label class="parameter">
+          <span class="parameter-name">这句话</span>
+          <input name="sentence" autocomplete="off" placeholder="例如:把长度改成 200mm,宽度改成 80mm" />
+          <span class="parameter-hint">可以一句话改多个参数;看不懂的说法会被明确拒绝</span>
+        </label>
+      </form>
+      <p id="nl-status" class="hint" aria-live="polite"></p>
+      <div id="nl-proposal" class="nl-proposal" hidden></div>
+      <p id="nl-error" class="error" role="alert" hidden></p>
+    </section>
+
     <section class="panel log" aria-label="意图记录">
       <div class="log-head">
         <h2>意图记录</h2>
@@ -248,6 +284,10 @@ const customerFormEl = must<HTMLFormElement>("#customer-form");
 const rfqErrorEl = must<HTMLParagraphElement>("#rfq-error");
 const unmetEl = must<HTMLUListElement>("#unmet-requirements");
 const unmetFormEl = must<HTMLFormElement>("#unmet-form");
+const nlFormEl = must<HTMLFormElement>("#nl-form");
+const nlStatusEl = must<HTMLParagraphElement>("#nl-status");
+const nlProposalEl = must<HTMLDivElement>("#nl-proposal");
+const nlErrorEl = must<HTMLParagraphElement>("#nl-error");
 const materialFormEl = must<HTMLFormElement>("#material-form");
 const materialSubmitEl = must<HTMLButtonElement>("#material-submit");
 const materialPendingEl = must<HTMLButtonElement>("#material-pending");
@@ -261,6 +301,12 @@ let panel: PanelState = emptyPanel();
 let preview: PreviewState = empty();
 /** The log as a panel: what exists, where it came from, which position is shown. */
 let history: HistoryPanel = emptyHistory();
+/**
+ * The NL entry point: the sentence, the proposal it produced, and what of that
+ * proposal the user still wants (ADR-0019). Kept apart from `panel` because it
+ * is not design state — nothing in it exists until the user confirms.
+ */
+let nl: NlPanel = emptyNl();
 /**
  * The record's *latest* revision.
  *
@@ -305,7 +351,278 @@ function renderAll(): void {
   renderRfq();
   renderParameters();
   renderConflict();
+  renderNl();
   renderHistory();
+}
+
+/**
+ * Render the NL panel: the sentence, the proposal, or the refusal.
+ *
+ * Three things must stay visibly different, because the user's next action
+ * depends on which one they are looking at:
+ *
+ *  - a *proposal* is a thing to confirm — it lists each parameter with the value
+ *    it replaces, so a misreading is visible before it is history;
+ *  - a *refusal* is not an error, it is an answer: it says the sentence could not
+ *    be mapped and lists what this template can change (ADR-0016), so the next
+ *    attempt has somewhere to start;
+ *  - a *transport/mapper failure* is an error, and says so in red.
+ *
+ * Nothing here composes a sentence about the design: every string is either the
+ * user's own words or copy the server assembled from the schema (ADR-0019).
+ */
+function renderNl(): void {
+  const recordId = latest?.record_id ?? null;
+  const sentenceInput = nlFormEl.elements.namedItem("sentence") as HTMLInputElement | null;
+  if (sentenceInput && document.activeElement !== sentenceInput) {
+    sentenceInput.value = nl.sentence;
+  }
+
+  nlErrorEl.hidden = nl.error === null;
+  nlErrorEl.textContent = nl.error ?? "";
+
+  nlProposalEl.innerHTML = "";
+  nlProposalEl.hidden = nl.status === "idle";
+  nlStatusEl.dataset.tone = nl.status === "refused" ? "refused" : "";
+
+  if (recordId === null) {
+    nlStatusEl.textContent = "选一个部件族之后才能改参数。";
+    nlProposalEl.hidden = true;
+    return;
+  }
+
+  if (nl.status === "mapping") {
+    nlStatusEl.textContent = "正在把这句中文解释成参数改动…";
+    return;
+  }
+  if (nl.status === "idle") {
+    nlStatusEl.textContent = "";
+    nlProposalEl.hidden = true;
+    return;
+  }
+
+  const preview = nl.preview;
+  if (!preview) {
+    nlStatusEl.textContent = "";
+    nlProposalEl.hidden = true;
+    return;
+  }
+
+  if (preview.outcome === "rejected" && preview.rejection) {
+    nlStatusEl.textContent = preview.rejection.message;
+    nlProposalEl.append(rejectionBlock(preview.rejection));
+    return;
+  }
+
+  const summary = confirmSummary(nl);
+  nlStatusEl.textContent =
+    nl.status === "confirming"
+      ? "正在按确认的改动推导新一版…"
+      : "系统把这句中文解释成了下面这些改动;确认后才写入意图记录。";
+
+  const head = document.createElement("p");
+  head.className = "nl-head";
+  head.textContent = `「${preview.sentence}」→`;
+  nlProposalEl.append(head);
+
+  const list = document.createElement("ul");
+  list.className = "violations";
+  for (const change of preview.changes) {
+    list.append(proposalRow(change));
+  }
+  nlProposalEl.append(list);
+
+  if (summary) {
+    const note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = `${summary.headline}${summary.lines.join(";")}`;
+    nlProposalEl.append(note);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "nl-actions";
+
+  const confirm = document.createElement("button");
+  confirm.type = "button";
+  confirm.className = "action";
+  confirm.textContent = nl.status === "confirming" ? "写入中…" : "确认并写入";
+  confirm.disabled = !canConfirm(nl);
+  confirm.addEventListener("click", () => void confirmMapping());
+
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "action";
+  cancel.textContent = "取消";
+  cancel.disabled = nl.status === "confirming";
+  // Cancelling writes nothing, so there is nothing to undo — the record never
+  // heard about this proposal.
+  cancel.addEventListener("click", () => {
+    nl = dismissed(nl);
+    renderNl();
+  });
+
+  actions.append(confirm, cancel);
+  nlProposalEl.append(actions);
+}
+
+/**
+ * One proposed change, with a tick.
+ *
+ * The tick is how a user disagrees with *part* of an interpretation — "it got the
+ * length right but I said width" — without having to reword the sentence.
+ */
+function proposalRow(change: { name: string; label: string; text: string }): HTMLElement {
+  const item = document.createElement("li");
+  item.className = "violation";
+  const label = document.createElement("label");
+  label.className = "nl-change";
+
+  const tick = document.createElement("input");
+  tick.type = "checkbox";
+  tick.checked = nl.kept[change.name] === true;
+  tick.addEventListener("change", () => {
+    nl = keep(nl, change.name, tick.checked);
+    renderNl();
+  });
+
+  const text = document.createElement("span");
+  text.textContent = change.text;
+  label.append(tick, text);
+  item.append(label);
+  return item;
+}
+
+/**
+ * A refusal: what happened, and what this template can change instead.
+ *
+ * The parameter list comes from the schema, not from the model, which is the
+ * whole reason a refusal can be trusted as a guide (ADR-0019).
+ */
+function rejectionBlock(
+  rejection: { detail: string; sentence: string; parameters: { label: string; meaning: string; range: string; current: string }[] },
+): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "nl-rejection";
+
+  const head = document.createElement("p");
+  head.className = "nl-refusal-head";
+  head.textContent = `「${rejection.sentence}」没有改动任何参数。`;
+  wrap.append(head);
+
+  if (rejection.detail) {
+    const detail = document.createElement("p");
+    detail.className = "hint";
+    detail.textContent = rejection.detail;
+    wrap.append(detail);
+  }
+
+  const caption = document.createElement("p");
+  caption.className = "hint";
+  caption.textContent = "这个模板能改的参数:";
+  wrap.append(caption);
+
+  const list = document.createElement("ul");
+  list.className = "violations";
+  for (const parameter of rejection.parameters) {
+    const item = document.createElement("li");
+    item.className = "violation";
+    const name = document.createElement("strong");
+    name.textContent = parameter.label;
+    const body = document.createElement("span");
+    body.textContent = `${parameter.meaning} 范围 ${parameter.range},当前 ${parameter.current}`;
+    item.append(name, body);
+    list.append(item);
+  }
+  wrap.append(list);
+
+  const dismiss = document.createElement("button");
+  dismiss.type = "button";
+  dismiss.className = "action";
+  dismiss.textContent = "知道了";
+  dismiss.addEventListener("click", () => {
+    nl = dismissed(nl);
+    renderNl();
+  });
+  wrap.append(dismiss);
+
+  return wrap;
+}
+
+/**
+ * Ask the server what one sentence means. Writes nothing.
+ *
+ * Serialised behind the same queue as edits: the engine holds one design and the
+ * server builds one revision at a time, so a preview must not race an edit that
+ * is still deriving.
+ */
+async function requestMapping(): Promise<void> {
+  if (!latest) return;
+  const sentenceInput = nlFormEl.elements.namedItem("sentence") as HTMLInputElement | null;
+  const sentence = (sentenceInput?.value ?? nl.sentence).trim();
+  if (!sentence) {
+    nl = { ...nl, error: "先说一句想改什么,例如「把壁厚改成 3mm」。" };
+    renderNl();
+    return;
+  }
+
+  nl = beginMapping(typing(nl, sentence));
+  renderNl();
+
+  const run = queue.then(async () => {
+    try {
+      nl = previewed(nl, fromPreview(await previewMapping(latest!.record_id, sentence)));
+    } catch (error) {
+      const failure =
+        error instanceof ApiFailure
+          ? error.failure
+          : { kind: "network", message: (error as Error).message };
+      nl = previewFailed(nl, failure.message);
+    }
+    renderNl();
+  });
+  queue = run.catch(() => undefined);
+  await run;
+}
+
+/**
+ * Confirm the proposal on screen: build it, then append it as one `nl` line.
+ *
+ * Same build-then-append order as every other write (ADR-0023): a change that
+ * never became geometry must not be in the record.  On success the log, the panel
+ * and the preview all move together, because they are three views of one design.
+ */
+async function confirmMapping(): Promise<void> {
+  if (!latest) return;
+  const recordId = latest.record_id;
+  const body = confirmRequest(nl);
+  if (!body) return;
+
+  nl = confirming(nl);
+  renderNl();
+
+  const run = queue.then(async () => {
+    try {
+      const updated = await applyMapping(recordId, body);
+      nl = confirmed(nl);
+      latest = updated;
+      panel = applied(panel, updated);
+      present(updated);
+      await refreshHistory(recordId);
+      await refreshRfq(recordId);
+      renderAll();
+    } catch (error) {
+      const failure =
+        error instanceof ApiFailure
+          ? error.failure
+          : { kind: "network", message: (error as Error).message };
+      // The proposal stays on screen: the user may want to drop the change that
+      // was refused instead of retyping the whole sentence.
+      nl = confirmFailed(nl, failure.message);
+      renderNl();
+    }
+  });
+  queue = run.catch(() => undefined);
+  await run;
 }
 
 function setPreview(next: PreviewState): void {
@@ -1345,6 +1662,9 @@ async function openTemplate(chosen: Template): Promise<void> {
   // prevents is silent: a bracket's 140 mm length arriving in an enclosure.
   panel = emptyPanel();
   history = emptyHistory();
+  // A proposal belongs to the family it was computed against; carrying it into a
+  // new design would offer to apply another family's parameters.
+  nl = emptyNl();
   latest = null;
   rfq = null;
   selectedViolation = null;
@@ -1471,6 +1791,23 @@ async function bootstrap(): Promise<void> {
   }
   materialPendingEl.addEventListener("click", () => void saveMaterial({ pending: true }));
 
+  // The NL entry point: submit asks what the sentence means, which writes nothing.
+  // Confirmation is a second, explicit click (`confirmMapping`) — the ticket's
+  // "must be confirmed before it is applied" is this gap and nothing else.
+  nlFormEl.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void requestMapping();
+  });
+  const sentenceInput = nlFormEl.elements.namedItem("sentence");
+  if (sentenceInput instanceof HTMLInputElement) {
+    sentenceInput.addEventListener("input", () => {
+      // A new sentence makes the old proposal stale; `typing` is what drops it,
+      // so the panel can never confirm a mapping of words no longer in the box.
+      nl = typing(nl, sentenceInput.value);
+      renderNl();
+    });
+  }
+
   renderAll();
 
   try {
@@ -1506,5 +1843,5 @@ void bootstrap();
 // `selectedViolation` rides along so the list→model link can be inspected
 // without guessing which row is lit.
 Object.defineProperty(window, "__aidc", {
-  get: () => ({ panel, preview, history, latest, rfq, selectedViolation }),
+  get: () => ({ panel, preview, history, latest, rfq, selectedViolation, nl }),
 });

@@ -28,11 +28,11 @@ header.bar {
 header.bar h1 { margin: 0; font-size: 18px; letter-spacing: 0.04em; }
 header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 
-/* RFQ · 部件族 · 参数 · 预览 · DFM · 意图记录 */
+/* RFQ · 部件族 · 参数 · 预览 · DFM · 意图记录 · 自然语言 */
 .layout {
   display: grid;
   grid-template-columns: 250px 220px 340px 1fr 280px;
-  grid-template-rows: minmax(560px, calc(100vh - 140px)) 260px;
+  grid-template-rows: minmax(560px, calc(100vh - 140px)) 260px auto;
   gap: 14px;
   padding: 16px 20px 24px;
 }
@@ -42,11 +42,15 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 .panel.preview { grid-column: 4; grid-row: 1; }
 .panel.dfm { grid-column: 5; grid-row: 1; }
 .panel.log { grid-column: 4 / span 2; grid-row: 2; }
+/* The NL entry sits under the whole design row: a sentence can change any
+   parameter, so it belongs to no single panel, and its proposal needs the width
+   to show each change beside the value it replaces. */
+.panel.nl { grid-column: 1 / span 3; grid-row: 3; }
 
 @media (max-width: 1500px) {
   .layout {
     grid-template-columns: 220px 200px 320px 1fr;
-    grid-template-rows: minmax(520px, auto) auto auto;
+    grid-template-rows: minmax(520px, auto) auto auto auto;
   }
   .panel.rfq { grid-column: 1; grid-row: 1 / span 2; }
   .panel.templates { grid-column: 2; grid-row: 1 / span 2; }
@@ -54,6 +58,7 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   .panel.preview { grid-column: 4; grid-row: 1; }
   .panel.dfm { grid-column: 4; grid-row: 2; }
   .panel.log { grid-column: 1 / -1; grid-row: 3; }
+  .panel.nl { grid-column: 1 / -1; grid-row: 4; }
 }
 
 .panel {
@@ -528,3 +533,40 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   color: var(--warn);
   font-size: 12px;
 }
+
+/* -- the NL entry point (ADR-0019) -------------------------------------- */
+
+.nl-proposal {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.nl-head {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.nl-proposal .violation { border-left-color: #6a5a8c; }
+.nl-change {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.nl-proposal .violation:has(.nl-change input:not(:checked)) {
+  opacity: 0.55;
+  border-left-color: var(--line);
+}
+.nl-actions {
+  display: flex;
+  gap: 8px;
+}
+.nl-rejection { display: flex; flex-direction: column; gap: 8px; }
+.nl-refusal-head {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--warn);
+}
+#nl-status[data-tone="refused"] { color: var(--warn); }

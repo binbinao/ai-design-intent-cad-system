@@ -51,6 +51,11 @@ class ParameterSpec:
     label: str = ""
     #: What the number *means* to a semi-professional, in one sentence.
     meaning: str = ""
+    #: Other Chinese ways a user may name this parameter (「厚度」 for
+    #: `wall_thickness`).  Declared beside the label in the same sidecar, because
+    #: it is the same kind of fact: vocabulary, not geometry — and the NL mapper
+    #: must not invent names the template never promised to answer to.
+    aliases: tuple[str, ...] = ()
 
     @property
     def is_numeric(self) -> bool:
@@ -71,6 +76,8 @@ class ParameterSpec:
             described["max"] = self.maximum
         if self.values:
             described["values"] = list(self.values)
+        if self.aliases:
+            described["aliases"] = list(self.aliases)
         return described
 
 
@@ -128,7 +135,7 @@ def load_template(directory: Path) -> Template:
         )
 
     parameters: dict[str, ParameterSpec] = {}
-    labels, meanings = _read_docs(directory)
+    labels, meanings, aliases = _read_docs(directory)
     for name, raw in (manifest.get("parameters") or {}).items():
         parameters[name] = ParameterSpec(
             name=name,
@@ -140,6 +147,7 @@ def load_template(directory: Path) -> Template:
             values=tuple(raw.get("values") or ()),
             label=labels.get(name, ""),
             meaning=meanings.get(name, ""),
+            aliases=aliases.get(name, ()),
         )
     if not parameters:
         raise DerivationFailure(
@@ -215,15 +223,21 @@ def _min_draft_deg(manifest: dict, path: Path) -> float:
     return value
 
 
-def _read_docs(directory: Path) -> tuple[dict[str, str], dict[str, str]]:
-    """The panel's prose for this family: `[labels]` and `[meanings]`.
+def _read_docs(directory: Path) -> tuple[dict[str, str], dict[str, str], dict[str, tuple[str, ...]]]:
+    """The panel's prose for this family: `[labels]`, `[meanings]` and `[aliases]`.
 
     Missing file or missing key is not an error — a template whose parameters
     have no prose yet still derives — but the panel will show the raw
     identifier, and `test_parameter_panel.py` pins that both shipped families do
     carry prose.
+
+    `[aliases]` is the vocabulary the NL mapper may recognise, kept here for the
+    same reason as the labels: it is prose about the parameter, not part of its
+    geometry, so it is excluded from the template version digest (fixing 「厚度」 →
+    「壁厚」 must not make every old RFQ unopenable).  An array is spelled with
+    `aliases.<name> = ["…"]` so several spellings need no separator convention.
     """
-    merged: dict[str, dict[str, str]] = {"labels": {}, "meanings": {}}
+    merged: dict[str, dict[str, Any]] = {"labels": {}, "meanings": {}, "aliases": {}}
     for path in sorted(directory.iterdir()):
         if not path.is_file() or not _DOC_FILE.match(path.name):
             continue
@@ -235,10 +249,13 @@ def _read_docs(directory: Path) -> tuple[dict[str, str], dict[str, str]]:
                 message=f"参数说明文件解析失败:{path}",
                 detail=str(exc),
             ) from exc
-        for field in merged:
+        for field in ("labels", "meanings"):
             for name, text in (payload.get(field) or {}).items():
                 merged[field].setdefault(name, str(text))
-    return merged["labels"], merged["meanings"]
+        for name, words in (payload.get("aliases") or {}).items():
+            merged["aliases"].setdefault(name, tuple(str(word) for word in words))
+
+    return merged["labels"], merged["meanings"], merged["aliases"]
 
 
 def template_version(directory: Path) -> str:

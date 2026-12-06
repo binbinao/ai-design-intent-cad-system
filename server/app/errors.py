@@ -27,6 +27,10 @@ class ErrorKind(StrEnum):
     EXPORT_FAILED = "export_failed"
     NOTHING_TO_UNDO = "nothing_to_undo"
     CONFLICT = "conflict"
+    #: The NL entry point is wired to a mapper that cannot answer (no model
+    #: client, or an unrecognised `NL_MAPPER`).  Distinct from a refusal: the
+    #: sentence may have been perfectly mappable, the system just cannot read it.
+    NL_MAPPER_UNCONFIGURED = "nl_mapper_unconfigured"
 
 
 class DerivationFailure(Exception):

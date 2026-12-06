@@ -49,6 +49,9 @@ def validate(template: Template, changes: dict[str, str]) -> dict[str, str]:
                 raise _refusal(
                     f"参数 {name} 的单位是 {spec.unit},收到 {unit or '(无)'}",
                     "模板里参数的单位是固定的,不要换算后再填。",
+                    parameter=name,
+                    value=f"{value:g} {unit}".strip(),
+                    unit=spec.unit,
                 )
             if spec.minimum is not None and value < spec.minimum:
                 raise _refusal(

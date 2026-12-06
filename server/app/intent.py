@@ -101,6 +101,11 @@ class ChangeEntry:
     #: Which violation, and which parameter — enough to answer "why did this
     #: change?" without re-running the check on an old revision.
     dfm_fix: dict[str, str] | None = None
+    #: Only when the line came from a confirmed NL mapping (ADR-0019): the
+    #: sentence the user wrote, verbatim.  Stored so "why is this wall 3 mm" can
+    #: be answered from the record alone — the request that motivated the change
+    #: is part of what the change *means*.
+    nl_request: dict[str, str] | None = None
 
     @property
     def is_milestone(self) -> bool:
@@ -126,6 +131,7 @@ class ChangeEntry:
             "reverts_sequence": self.reverts_sequence,
             "milestone_label": self.milestone,
             "dfm_fix": self.dfm_fix,
+            "nl_request": self.nl_request,
         }
 
 
@@ -170,6 +176,7 @@ def prepare_change(
     reverts_sequence: int | None = None,
     milestone: str | None = None,
     dfm_fix: dict[str, str] | None = None,
+    nl_request: dict[str, str] | None = None,
 ) -> ChangeEntry:
     """Build the line that *would* be appended, without writing it.
 
@@ -191,6 +198,7 @@ def prepare_change(
         reverts_sequence=reverts_sequence,
         milestone=milestone,
         dfm_fix=dict(dfm_fix) if dfm_fix else None,
+        nl_request=dict(nl_request) if nl_request else None,
     )
 
 
@@ -226,6 +234,7 @@ def append_change(
     reverts_sequence: int | None = None,
     milestone: str | None = None,
     dfm_fix: dict[str, str] | None = None,
+    nl_request: dict[str, str] | None = None,
 ) -> ChangeEntry:
     """Append one change line, creating the file if needed."""
     return append_entry(
@@ -243,6 +252,7 @@ def append_change(
             reverts_sequence=reverts_sequence,
             milestone=milestone,
             dfm_fix=dfm_fix,
+            nl_request=nl_request,
         ),
     )
 
@@ -418,6 +428,7 @@ def _entry_to_json(entry: ChangeEntry) -> dict[str, Any]:
         "reverts_sequence": entry.reverts_sequence,
         "milestone": entry.milestone,
         "dfm_fix": entry.dfm_fix,
+        "nl_request": entry.nl_request,
     }
 
 
@@ -440,6 +451,7 @@ def _entry_from_json(payload: dict[str, Any], number: int) -> ChangeEntry:
             reverts_sequence=payload.get("reverts_sequence"),
             milestone=payload.get("milestone"),
             dfm_fix=payload.get("dfm_fix"),
+            nl_request=payload.get("nl_request"),
         )
     except (KeyError, TypeError) as exc:
         raise DerivationFailure(

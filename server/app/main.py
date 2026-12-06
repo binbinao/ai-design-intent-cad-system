@@ -26,14 +26,14 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app import dfm, intent, parameters, record_tier
+from app import dfm, intent, nlmap, parameters, record_tier
 from app import materials as materials_module
 from app.deriver import derive, derive_entry, derive_parameters, material_for
 from app.errors import DerivationFailure, ErrorKind
@@ -62,6 +62,10 @@ _STATUS_BY_KIND = {
     ErrorKind.EXPORT_FAILED: 500,
     ErrorKind.NOTHING_TO_UNDO: 409,
     ErrorKind.CONFLICT: 409,
+    # Not a refusal: the sentence was fine, the system has no model wired up.
+    # 503 because it is a deployment fault, not something the user can fix by
+    # rewording.
+    ErrorKind.NL_MAPPER_UNCONFIGURED: 503,
 }
 
 #: How a channel is spelled on the `/changes` payload.  The record keeps the
@@ -164,6 +168,31 @@ class ParameterChangeRequest(BaseModel):
 
 class MilestoneRequest(BaseModel):
     label: str
+
+
+class NlPreviewRequest(BaseModel):
+    """One Chinese sentence, to be interpreted but not applied (ADR-0019).
+
+    There is no `changes` here on purpose: the caller has not seen the mapping
+    yet, so it cannot name the parameters.  A preview that accepted a change set
+    would be a second way to write, which is exactly what the confirm step is for.
+    """
+
+    sentence: str = Field(min_length=1)
+
+
+class NlApplyRequest(BaseModel):
+    """The sentence, plus the change set the user actually saw and confirmed.
+
+    The changes travel back from the preview rather than being re-derived here:
+    re-running the mapper would risk applying an interpretation nobody read
+    (the same rule the DFM fix door follows).  `base_revision` lets the server
+    report what arrived while the confirmation sat on screen (ADR-0008).
+    """
+
+    sentence: str = Field(min_length=1)
+    changes: dict[str, str] = Field(min_length=1)
+    base_revision: int | None = None
 
 
 class AdoptFixRequest(BaseModel):
@@ -483,6 +512,100 @@ def create_app() -> FastAPI:
         payload["conflict"] = conflict
         return payload
 
+    @app.post("/api/records/{record_id}/nl/preview")
+    def preview_mapping(record_id: str, request: NlPreviewRequest) -> dict[str, Any]:
+        """Interpret one sentence, and answer with what it *would* change.
+
+        Nothing is written: this is the step that makes 「再窄一点」 safe, because
+        the interpretation is a proposal the user reads before it becomes history
+        (ADR-0016).  A refusal answers 200 with `outcome: "rejected"` — the
+        request was understood and handled, it simply became no change; a 4xx here
+        would make a perfectly normal case look like a fault.
+
+        The mapper is only reached for a non-blank sentence: a blank one is not a
+        sentence the system failed to understand, it is a missing input.
+        """
+        settings = get_settings()
+        paths = _store(settings).get(record_id)
+
+        sentence = request.sentence.strip()
+        if not sentence:
+            raise DerivationFailure(
+                kind=ErrorKind.INVALID_PARAMETERS,
+                message="这句话是空的,没有可映射的内容。",
+                detail="用一句中文说出想改什么,例如「把壁厚改成 3mm」。",
+                fields={"field": "sentence"},
+            )
+
+        entries = intent.read_changes(paths.intent_file)
+        current = entries[-1]
+        template = load_template(_template_dir(settings, current.template_id))
+
+        mapping_request = nlmap.MappingRequest.from_template(
+            template, current.parameters, sentence=sentence
+        )
+        result = nlmap.map_sentence(template, mapping_request, get_nl_mapper())
+        payload = result.as_dict()
+        payload["record_id"] = paths.record_id
+        payload["base_revision"] = current.sequence
+        return payload
+
+    @app.post("/api/records/{record_id}/nl/apply")
+    def apply_mapping(record_id: str, request: NlApplyRequest) -> dict[str, Any]:
+        """Confirm a mapping: build it, then append it as one `nl` line.
+
+        Mechanically the same build-then-append path as a direct edit (ADR-0023:
+        a change that never became geometry must not be written).  What makes it
+        its own door is the provenance: the line says `nl` and carries the sentence
+        that produced it, so the answer to "why is this wall 3 mm" points at what
+        the user said, not at a number nobody remembers typing.
+
+        The change set is re-validated here even though the preview checked it —
+        the record may have moved on since, and a request is not trusted to be the
+        preview's own output.
+        """
+        settings = get_settings()
+        paths = _store(settings).get(record_id)
+
+        sentence = request.sentence.strip()
+        entries = intent.read_changes(paths.intent_file)
+        current = entries[-1]
+        template = load_template(_template_dir(settings, current.template_id))
+
+        changes = parameters.validate(template, request.changes)
+        revised = {**current.parameters, **changes}
+        conflict = _conflict(paths.intent_file, request.base_revision, current.sequence)
+
+        rfq_document = _store(settings).rfq(paths)
+        entry = intent.prepare_change(
+            paths.intent_file,
+            template_id=template.template_id,
+            template_version=template.version,
+            engine_version=current.engine_version,
+            parameters=revised,
+            changed=changes,
+            source=intent.SOURCE_NL,
+            nl_request={"sentence": sentence},
+        )
+        derivation = _settle(
+            settings,
+            paths,
+            template,
+            entry,
+            [*entries, entry],
+            material=rfq_document.material,
+        )
+        entry = _with_quality(entry, derivation)
+        intent.append_entry(paths.intent_file, entry)
+
+        payload = _record_payload(
+            paths, derivation, template, entry.sequence, entries=[*entries, entry]
+        )
+        payload["sentence"] = sentence
+        payload["changes_map"] = changes
+        payload["conflict"] = conflict
+        return payload
+
     @app.get("/api/records/{record_id}/history")
     def history(record_id: str) -> dict[str, Any]:
         settings = get_settings()
@@ -722,6 +845,18 @@ def _ensure_engine(settings: Settings) -> None:
     key = f"{settings.solidcraft_cli}:{settings.solidcraft_version}"
     if key not in _ENGINE_CHECKED:
         _ENGINE_CHECKED[key] = settings.assert_engine_version_matches()
+
+
+#: Where a real model is wired in.  `NL_MAPPER=llm` builds `nlmap.LlmMapper` with
+#: this function as its `complete`; left `None` the mapper refuses loudly instead
+#: of guessing.  Assign it at startup (or in a test) to plug in a provider —
+#: prompt in, text out is the whole contract (ADR-0019: one call site, swappable).
+NL_LLM_COMPLETE: Callable[[str], str] | None = None
+
+
+def get_nl_mapper() -> nlmap.Mapper:
+    """The mapper this process uses; tests replace this."""
+    return nlmap.mapper_named(get_settings().nl_mapper, complete=NL_LLM_COMPLETE)
 
 
 def _template_dirs(settings: Settings) -> list[Path]:
