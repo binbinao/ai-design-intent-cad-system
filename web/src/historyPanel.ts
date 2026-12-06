@@ -89,7 +89,7 @@ export const emptyHistory = (): HistoryPanel => ({
   redoAvailable: false,
 });
 
-export function fromServer(payload: ServerHistory): HistoryPanel {
+export function historyFromServer(payload: ServerHistory): HistoryPanel {
   const rows: HistoryRow[] = payload.entries.map((entry) => ({
     position: entry.sequence,
     recordedAt: entry.recorded_at,

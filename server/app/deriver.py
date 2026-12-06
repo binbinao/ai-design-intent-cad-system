@@ -1,9 +1,18 @@
 """Seam A: the deterministic deriver.
 
-One call turns an intent record into geometry and production data:
+One call turns an RFQ and its design into geometry and production data:
 
-    intent record + replay target + template folder + material
-        -> GLB + STEP + simplified BOM + DFM violations
+    RFQ (customer, material, unmet requirements) + intent record + replay target
+        + template folder
+        -> GLB + STEP + simplified BOM + DFM violations + unmet requirements
+
+Note what the input is.  Since ADR-0024 the design and the commercial layer are
+two documents, so the deriver takes both: the *material* (and therefore the
+density behind every mass figure) comes from the RFQ, while the parameters and
+their history come from the intent record.  Handing the material in separately
+would let a caller derive with a material that the RFQ on disk never recorded,
+which is exactly the drift ADR-0018's "record the density used" is guarding
+against.
 
 What it deliberately does *not* do:
 
@@ -27,6 +36,7 @@ from typing import Any
 from app import dfm, intent
 from app.engine import EngineSession
 from app.errors import DerivationFailure, ErrorKind
+from app.rfq import Material, Rfq, UnmetRequirement
 from app.settings import Settings
 from app.template import Template, load_template
 
@@ -35,19 +45,7 @@ THICKNESS_MIN_EXPRESSION = f"{dfm.MIN_WALL_MM:g} mm"
 
 _NUMBER = re.compile(r"^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*([a-zA-Z°]*)\s*$")
 
-
-@dataclass(frozen=True)
-class Material:
-    """Material as the RFQ knows it: grade, density, and where the density came from.
-
-    Density is never guessed (ADR-0018).  A caller without a density must say so
-    by passing `density_g_cm3=None`, and the BOM then reports mass as
-    unavailable rather than inventing a number.
-    """
-
-    grade: str
-    density_g_cm3: float | None
-    density_source: str
+__all__ = ["Bom", "Derivation", "Material", "copy_export", "derive", "derive_entry", "derive_parameters"]
 
 
 @dataclass(frozen=True)
@@ -89,6 +87,7 @@ class Derivation:
     code: str
     volume_mm3: float
     envelope_mm: tuple[float, float, float]
+    unmet_requirements: tuple[UnmetRequirement, ...] = ()
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -114,21 +113,22 @@ class Derivation:
 
 def derive(
     *,
+    rfq: Rfq,
     record_path: Path,
     template_dir: Path,
-    material: Material,
     out_dir: Path,
     settings: Settings,
     replay_to: int | None = None,
 ) -> Derivation:
-    """Derive the design at `replay_to` (default: the last line)."""
+    """Derive the design of `rfq` at `replay_to` (default: the last line)."""
     entry = intent.replay(record_path, replay_to)
     return derive_entry(
         entry=entry,
         template_dir=template_dir,
-        material=material,
+        material=rfq.material,
         out_dir=out_dir,
         settings=settings,
+        rfq=rfq,
     )
 
 
@@ -139,6 +139,7 @@ def derive_entry(
     material: Material,
     out_dir: Path,
     settings: Settings,
+    rfq: Rfq | None = None,
 ) -> Derivation:
     """Derive the design one log line describes.
 
@@ -146,6 +147,10 @@ def derive_entry(
     change, derive it, and only append it once the geometry exists.  That is what
     keeps the record append-only: no line ever needs its quality attributes
     patched in afterwards, and no line describes a design that was never built.
+
+    `rfq` is the commercial document the design belongs to; it is only needed for
+    the unmet requirements the deliverable must carry (ADR-0021), never for the
+    parameters — those come from the line.
     """
     template = load_template(template_dir)
 
@@ -168,6 +173,7 @@ def derive_entry(
         )
 
     return derive_parameters(
+        rfq=rfq,
         template_dir=template_dir,
         parameters=entry.parameters,
         sequence=entry.sequence,
@@ -180,6 +186,7 @@ def derive_entry(
 
 def derive_parameters(
     *,
+    rfq: Rfq | None = None,
     template_dir: Path,
     parameters: dict[str, str],
     sequence: int,
@@ -272,6 +279,7 @@ def derive_parameters(
         code=str(inserted.get("code") or ""),
         volume_mm3=volume,
         envelope_mm=envelope,
+        unmet_requirements=rfq.unmet_requirements if rfq is not None else (),
         extra={
             "engine_parameters": engine_parameters,
             "bodies": inserted.get("bodies") or [],

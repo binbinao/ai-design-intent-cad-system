@@ -26,6 +26,7 @@ class ErrorKind(StrEnum):
     TEMPLATE_NOT_FOUND = "template_not_found"
     EXPORT_FAILED = "export_failed"
     NOTHING_TO_UNDO = "nothing_to_undo"
+    CONFLICT = "conflict"
 
 
 class DerivationFailure(Exception):

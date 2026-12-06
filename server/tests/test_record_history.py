@@ -9,14 +9,13 @@ The record is built with `start_record`/`append_change` only — replay must wor
 on a plain log, not on anything the API layer remembers.
 """
 
-from __future__ import annotations
+import pytest
 
 from dataclasses import replace
 
-import pytest
-
 from app import intent
-from app.deriver import Material, derive, derive_entry
+from app.deriver import derive, derive_entry
+from app.rfq import Customer, Material, Rfq
 from app.settings import Settings
 from app.template import load_template
 
@@ -32,6 +31,16 @@ DEFAULTS = {
 }
 
 PA66 = Material(grade="PA66-GF30", density_g_cm3=1.36, density_source="builtin_table")
+
+#: The material lives on the RFQ, not on the record (ADR-0024), so replaying a
+#: position needs the commercial document alongside the log.
+def rfq_document(record_id: str = "history-test") -> Rfq:
+    return Rfq.new(
+        record_id,
+        PA66,
+        customer=Customer(name="回放用例"),
+        created_at="2026-01-01T00:00:00Z",
+    )
 
 
 @pytest.fixture
@@ -87,9 +96,9 @@ def record(scratch, settings, bracket_template):
 
 def derive_at(record, scratch, settings, bracket_template, position):
     return derive(
+        rfq=rfq_document(),
         record_path=record,
         template_dir=bracket_template,
-        material=PA66,
         out_dir=scratch / "out",
         settings=settings,
         replay_to=position,

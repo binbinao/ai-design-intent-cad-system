@@ -6,7 +6,7 @@ import {
   channelLabel,
   emptyHistory,
   entryAt,
-  fromServer,
+  historyFromServer,
   latestPosition,
   replayTarget,
   selectedEntry,
@@ -97,20 +97,20 @@ const server: ServerHistory = {
 
 describe("history rows", () => {
   /** `noUncheckedIndexedAccess` is on, so indexing is checked; the fixtures fix the length. */
-  const row = (panel: ReturnType<typeof fromServer>, index: number) => {
+  const row = (panel: ReturnType<typeof historyFromServer>, index: number) => {
     const found = panel.rows[index];
     if (!found) throw new Error(`no row ${index}`);
     return found;
   };
 
   it("lists every change in the order the log records", () => {
-    const panel = fromServer(server);
+    const panel = historyFromServer(server);
 
     expect(panel.rows.map((row) => row.position)).toEqual([1, 2, 3, 4]);
   });
 
   it("says which channel each change came from, in words", () => {
-    const panel = fromServer(server);
+    const panel = historyFromServer(server);
 
     expect(panel.rows.map((row) => row.channelLabel)).toEqual([
       "模板默认",
@@ -121,7 +121,7 @@ describe("history rows", () => {
   });
 
   it("shows the mass on both sides of a change, so the panel can show its cost", () => {
-    const panel = fromServer(server);
+    const panel = historyFromServer(server);
 
     expect(row(panel, 1).massBefore).toBe(56.74);
     expect(row(panel, 1).massAfter).toBe(61.2);
@@ -129,13 +129,13 @@ describe("history rows", () => {
   });
 
   it("marks an undo as a reversal of the line it names", () => {
-    const panel = fromServer(server);
+    const panel = historyFromServer(server);
 
     expect(row(panel, 3).reverts).toBe(2);
   });
 
   it("surfaces a milestone marker with its name and no parameter change", () => {
-    const milestone = row(fromServer(server), 2);
+    const milestone = row(historyFromServer(server), 2);
 
     expect(milestone.isMilestone).toBe(true);
     expect(milestone.label).toBe("方案 A:加厚版");
@@ -150,7 +150,7 @@ describe("history rows", () => {
 
 describe("choosing a position to replay to", () => {
   it("starts on the latest position, so opening the panel shows the current design", () => {
-    const panel = fromServer(server);
+    const panel = historyFromServer(server);
 
     expect(panel.selected).toBe(4);
     expect(latestPosition(panel)).toBe(4);
@@ -158,14 +158,14 @@ describe("choosing a position to replay to", () => {
   });
 
   it("replays to the chosen row, and the chosen row knows it is not the latest", () => {
-    const panel = withSelection(fromServer(server), 1);
+    const panel = withSelection(historyFromServer(server), 1);
 
     expect(replayTarget(panel)).toBe(1);
     expect(entryAt(panel, 1)?.isLatest).toBe(false);
   });
 
   it("can go back to the latest state after replaying into the past", () => {
-    const panel = withSelection(fromServer(server), 1);
+    const panel = withSelection(historyFromServer(server), 1);
 
     expect(replayTarget(panel)).toBe(1);
     const latest = latestPosition(panel);
@@ -174,7 +174,7 @@ describe("choosing a position to replay to", () => {
   });
 
   it("ignores a selection that is not a position in the log", () => {
-    const panel = withSelection(fromServer(server), 99);
+    const panel = withSelection(historyFromServer(server), 99);
 
     expect(replayTarget(panel)).toBe(4);
   });
@@ -182,7 +182,7 @@ describe("choosing a position to replay to", () => {
 
 describe("undo and redo availability", () => {
   it("reports what the server says is possible rather than guessing", () => {
-    const panel = fromServer(server);
+    const panel = historyFromServer(server);
 
     expect(canUndo(panel)).toBe(true);
     expect(canRedo(panel)).toBe(false);

@@ -1,0 +1,134 @@
+/**
+ * What the RFQ screen may claim about the RFQ and its design.
+ *
+ * ADR-0024 keeps two documents apart — the RFQ is the commercial layer, the
+ * intent record is the design — and the one thing the screen has to make
+ * unmistakable is *which design belongs to this RFQ*. That is the whole reason
+ * this module exists: the two documents share an id, so "they are the same
+ * thing" is exactly the mistake a careless UI makes.
+ *
+ * The rules encoded here:
+ *
+ *  - the RFQ is labelled by its customer, because that is what a person
+ *    recognises; an RFQ with no name yet says so instead of showing a hash;
+ *  - the design is always shown as a separate, named document, with the number
+ *    of changes behind it, so the reader can tell commercial data from
+ *    design history;
+ *  - a second design can never be attached (ADR-0025), so the UI offers no
+ *    "add another design" affordance — it offers "continue this design".
+ */
+
+export type RfqReadModel = {
+  rfqId: string;
+  customer: { name: string; contact: string; note: string };
+  material: { grade: string; densityGCm3: number | null; densitySource: string };
+  unmetRequirements: { text: string; reason: string; recordedAt: string }[];
+  intentRecord: { id: string; changeCount: number; latestRevision: number };
+  design: {
+    readUrl: string;
+    glbUrl: string;
+    stepUrl: string;
+    template: { id: string; version: string };
+    parameters: Record<string, string>;
+  };
+};
+
+export type RfqRaw = {
+  rfq_id: string;
+  created_at: string;
+  customer: { name: string; contact: string; note: string };
+  material: { grade: string; density_g_cm3: number | null; density_source: string };
+  unmet_requirements: { text: string; reason: string; recorded_at: string }[];
+  intent_record: { id: string; change_count: number; latest_revision: number };
+  design: {
+    read_url: string;
+    glb_url: string;
+    step_url: string;
+    template: { id: string; version: string };
+    parameters: Record<string, string>;
+  };
+};
+
+/** Map the server's snake_case payload onto the screen's names. */
+export function fromServer(raw: RfqRaw): RfqReadModel {
+  return {
+    rfqId: raw.rfq_id,
+    customer: {
+      name: raw.customer.name,
+      contact: raw.customer.contact,
+      note: raw.customer.note,
+    },
+    material: {
+      grade: raw.material.grade,
+      densityGCm3: raw.material.density_g_cm3,
+      densitySource: raw.material.density_source,
+    },
+    unmetRequirements: raw.unmet_requirements.map((entry) => ({
+      text: entry.text,
+      reason: entry.reason,
+      recordedAt: entry.recorded_at,
+    })),
+    intentRecord: {
+      id: raw.intent_record.id,
+      changeCount: raw.intent_record.change_count,
+      latestRevision: raw.intent_record.latest_revision,
+    },
+    design: {
+      readUrl: raw.design.read_url,
+      glbUrl: raw.design.glb_url,
+      stepUrl: raw.design.step_url,
+      template: raw.design.template,
+      parameters: raw.design.parameters,
+    },
+  };
+}
+
+export type RfqSummary = {
+  /** The heading: who asked, never the internal id. */
+  heading: string;
+  /** One line tying the container to its one design, for the detail view. */
+  designLine: string;
+  /** The only navigation the container offers towards its design. */
+  continueHref: string;
+  /** True when a second design must be refused rather than offered. */
+  acceptsAnotherDesign: false;
+  unmetRequirements: { text: string; reason: string }[];
+};
+
+const UNNAMED_CUSTOMER = "未填写客户";
+
+export function summarise(rfq: RfqReadModel): RfqSummary {
+  const name = rfq.customer.name.trim();
+  const heading = name.length > 0 ? name : UNNAMED_CUSTOMER;
+
+  return {
+    heading,
+    designLine: `设计 ${rfq.intentRecord.id} · ${rfq.intentRecord.changeCount} 条变更 · 第 ${rfq.intentRecord.latestRevision} 版`,
+    continueHref: rfq.design.readUrl,
+    acceptsAnotherDesign: false,
+    unmetRequirements: rfq.unmetRequirements.map((entry) => ({
+      text: entry.text,
+      reason: entry.reason,
+    })),
+  };
+}
+
+/**
+ * Whether an attempt to point this RFQ at another design can succeed.
+ *
+ * The server refuses it (ADR-0025) and answers 409; the UI asks first so it can
+ * explain *why* instead of surfacing a bare error. Re-stating the current link
+ * is not a new link, so it is allowed.
+ */
+export function canAttach(rfq: RfqReadModel, recordId: string): boolean {
+  return recordId === rfq.intentRecord.id;
+}
+
+/** The refusal a user reads when they try to attach a second design. */
+export function refuseAnotherDesign(rfq: RfqReadModel, recordId: string): string | null {
+  if (canAttach(rfq, recordId)) return null;
+  return (
+    `这个 RFQ 已经关联了一条意图记录(${rfq.intentRecord.id}),不能再关联第二条。` +
+    `一个 RFQ 只有一条设计历史线;要改设计,请在这条历史线上继续修改。`
+  );
+}
