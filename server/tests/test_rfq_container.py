@@ -276,6 +276,43 @@ def test_commercial_work_needs_no_engine(client, settings, monkeypatch):
     )
 
 
+def test_a_parameter_change_is_weighed_with_the_rfq_material_not_a_default(
+    client, data_dir
+):
+    """The design history must record the mass this RFQ's material produces.
+
+    The RFQ owns the material (ADR-0024), so a change recorded while the RFQ
+    quotes PA6-GF15 has to carry a mass computed from that density.  Deriving
+    with a built-in default instead would put a number in the log that no reader
+    could reconcile with the material on the container.
+    """
+    created = client.post("/api/rfqs", json={"template_id": "bracket"}).json()
+    rfq_id = created["rfq_id"]
+
+    # Swapping the material is ticket #12's interaction; here the container is
+    # simply edited on disk to say what this RFQ quotes.
+    document_path = data_dir / "records" / rfq_id / "rfq.json"
+    document = json.loads(document_path.read_text(encoding="utf-8"))
+    document["material"] = {
+        "grade": "PA6-GF15",
+        "density_g_cm3": 2.0,
+        "density_source": "user_input",
+    }
+    document_path.write_text(json.dumps(document), encoding="utf-8")
+
+    response = client.post(
+        f"/api/records/{rfq_id}/parameters", json={"changes": {"length": "240 mm"}}
+    )
+    assert response.status_code == 200
+
+    assert response.json()["bom"]["material_grade"] == "PA6-GF15"
+    assert response.json()["bom"]["density_g_cm3"] == 2.0
+
+    quality = client.get(f"/api/records/{rfq_id}/changes").json()["changes"][-1]["quality"]
+    assert quality["material_grade"] == "PA6-GF15"
+    assert quality["density_g_cm3"] == 2.0
+
+
 def test_an_unknown_rfq_is_reported_by_id(client):
     response = client.get("/api/rfqs/not-a-real-rfq")
 

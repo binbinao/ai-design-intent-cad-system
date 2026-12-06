@@ -96,6 +96,44 @@ def test_editing_one_parameter_returns_new_geometry_and_a_new_log_line(client):
     assert log[-1]["template"]["version"]
 
 
+def test_a_refused_change_never_appears_in_the_record(client):
+    created = client.post("/api/records", json={"template_id": "bracket"}).json()
+    record_id = created["record_id"]
+    before = client.get(f"/api/records/{record_id}/changes").json()["changes"]
+
+    for bad in ({"length": "9999 mm"}, {"wall_thickness": "12 mm"}, {"nope": "1 mm"}):
+        assert client.post(f"/api/records/{record_id}/parameters", json={"changes": bad}).status_code == 422
+
+    after = client.get(f"/api/records/{record_id}/changes").json()["changes"]
+    # Byte-for-byte unchanged: no line was added and none was rewritten.
+    assert after == before
+
+
+def test_the_record_is_only_ever_appended_to(client):
+    created = client.post("/api/records", json={"template_id": "bracket"}).json()
+    record_id = created["record_id"]
+    first = client.get(f"/api/records/{record_id}/changes").json()["changes"]
+
+    client.post(f"/api/records/{record_id}/parameters", json={"changes": {"width": "80 mm"}})
+    second = client.get(f"/api/records/{record_id}/changes").json()["changes"]
+
+    assert second[: len(first)] == first
+    assert len(second) == len(first) + 1
+
+
+def test_every_recorded_line_carries_the_mass_it_produced(client):
+    created = client.post("/api/records", json={"template_id": "bracket"}).json()
+    record_id = created["record_id"]
+
+    client.post(f"/api/records/{record_id}/parameters", json={"changes": {"length": "240 mm"}})
+
+    log = client.get(f"/api/records/{record_id}/changes").json()["changes"]
+    assert [line["quality"]["mass_g"] for line in log] == pytest.approx(
+        [created["bom"]["mass_g"], 103.66], abs=0.01
+    )
+    assert all(line["quality"]["density_g_cm3"] == 1.36 for line in log)
+
+
 def test_a_rejected_parameter_reports_the_reason_and_serves_no_geometry(client):
     created = client.post("/api/records", json={"template_id": "bracket"}).json()
     record_id = created["record_id"]
@@ -122,6 +160,46 @@ def test_a_rejected_parameter_reports_the_reason_and_serves_no_geometry(client):
 
     # The refused change left no trace in the record: it never became a design.
     log = client.get(f"/api/records/{record_id}/changes").json()["changes"]
+    assert len(log) == 1
+
+
+def test_a_timeout_surfaces_as_a_timeout_not_as_the_previous_geometry(
+    monkeypatch, engine_settings, repo_root, data_dir
+):
+    from app import main
+
+    settings = Settings(
+        solidcraft_cli=engine_settings["cli"],
+        solidcraft_version=engine_settings["version"],
+        derive_timeout_seconds=float(engine_settings["timeout"]),
+        data_dir=data_dir,
+        repo_root=repo_root,
+    )
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    client = TestClient(main.create_app())
+    created = client.post("/api/records", json={"template_id": "bracket"}).json()
+
+    impatient = Settings(
+        solidcraft_cli=settings.solidcraft_cli,
+        solidcraft_version=settings.solidcraft_version,
+        derive_timeout_seconds=0.001,
+        data_dir=settings.data_dir,
+        repo_root=settings.repo_root,
+    )
+    monkeypatch.setattr(main, "get_settings", lambda: impatient)
+
+    response = client.post(
+        f"/api/records/{created['record_id']}/parameters",
+        json={"changes": {"length": "240 mm"}},
+    )
+
+    assert response.status_code == 504
+    assert response.json()["failure"]["kind"] == "timeout"
+
+    # No revision 2 geometry exists to be mistaken for the new one.
+    assert client.get(f"/api/records/{created['record_id']}/preview/design-0002.glb").status_code == 404
+
+    log = client.get(f"/api/records/{created['record_id']}/changes").json()["changes"]
     assert len(log) == 1
 
 

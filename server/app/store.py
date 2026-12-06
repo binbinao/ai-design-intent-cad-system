@@ -24,7 +24,8 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from app import intent, rfq as rfq_doc
+from app import intent
+from app import rfq as rfq_doc
 from app.errors import DerivationFailure, ErrorKind
 from app.rfq import Customer, IntentRecordRef, Material, Rfq, UnmetRequirement
 
