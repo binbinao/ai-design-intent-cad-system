@@ -52,6 +52,51 @@ MIN_WALL_MM = 2.0
 #: different tools.  A module-level number here would be applied to whichever
 #: family happened to run, which is the cross-family leak ticket #13 forbids.
 
+#: The rules judged at the record tier, i.e. from parameter values alone.
+#:
+#: One set, used for two decisions that must never disagree: which violations a
+#: change *produces* without a rebuild, and which inherited violations a rebuilt
+#: verdict has to replace.  A rule that appears in one place and not the other
+#: would either be checked twice or silently dropped.
+RECORD_TIER_RULES = frozenset({"min_draft"})
+
+#: The parameters the record-tier rules read.  A change set built only from these
+#: can be judged without touching geometry (ADR-0011), which is what makes
+#: `is_record_tier_only` an answer about the *verdict* and not about the volume:
+#: `draft_angle` does move the geometry a little — measured, 0.5 → 4 deg shifts the
+#: enclosure by −214.01 mm³ (−0.464 %) and the bracket by −139.13 mm³ (−0.333 %) —
+#: but no DFM rule needs that number, so no rebuild needs to be paid for it.
+
+#: Quality-attribute keys an intent-record line uses to say where its numbers came
+#: from.  They live here, with the violations, because both modules that write
+#: them (`deriver` measures, `record_tier` carries) have to spell them the same.
+#:
+#: `measured_at` is absent on a line that was derived — "measured" is the default
+#: reading — and holds the line whose build produced the numbers otherwise.
+QUALITY_MEASURED_AT = "measured_at"
+#: Why those numbers are not this line's own, in a sentence the user can read.
+QUALITY_STALE_BECAUSE = "stale_because"
+#: The geometry-tier part of the verdict this line's geometry carries.  A
+#: record-tier change cannot fix a thin wall, so that violation has to survive a
+#: change that no longer rebuilds, or the list would report it as fixed.
+QUALITY_VIOLATIONS = "violations"
+
+
+def geometry_violations(violations: "list[Violation]") -> list[dict[str, Any]]:
+    """The part of a verdict a line keeps: everything except the record-tier rules.
+
+    The draft verdict is a function of a parameter the line already stores, so
+    writing it down would be a second copy that could disagree with `check_draft`
+    after a threshold change.  A wall verdict is a *measurement* of that geometry
+    and cannot be recomputed without building, so it is the part worth recording.
+    """
+    return [
+        violation.as_dict()
+        for violation in violations
+        if violation.rule not in RECORD_TIER_RULES
+    ]
+RECORD_TIER_PARAMETERS = frozenset({"draft_angle"})
+
 #: The colour a violation's patch is painted in the preview.  One constant, so a
 #: screenshot and the GLB it came from can be compared by eye.
 HIGHLIGHT_COLOR = "#ff3b30"
@@ -256,6 +301,83 @@ def check_draft(draft_angle_deg: float, minimum_deg: float) -> list[Violation]:
             highlight=None,
         )
     ]
+
+
+def record_tier_fix_message(
+    *, label: str, before: str, after: str, mass_before_g: float | None
+) -> str:
+    """The fix for a violation judged from a parameter, with its cost honestly owed.
+
+    Different from `fix_message` in exactly one place: the cost of raising the
+    draft angle is a *geometry* measurement, and the fast path this sentence
+    belongs to exists precisely to not build anything.  So the change is stated
+    in full and the weight is named as still to be measured, instead of quoting
+    the old weight as if it were the new one.
+    """
+    weight = (
+        f"当前重量 {mass_before_g:.2f} g" if mass_before_g is not None else "当前重量不可用"
+    )
+    return (
+        f"把{label}从 {before} 改到 {after};"
+        "拔模角由记录层判定,不需要几何,所以这条建议不用重建就能给出;"
+        f"{weight},改动后的重量要等下一次重建时实测。"
+    )
+
+
+def violation_from_dict(payload: dict[str, Any]) -> Violation:
+    """One violation as an intent-record line carries it, read back.
+
+    A per-line record of the geometry tier's verdict is what lets a later
+    record-tier change keep reporting "the wall on screen is thin" without
+    rebuilding to rediscover it (ADR-0011/0023).  The suggestion travels with it,
+    because its masses are a property of that same unbuilt geometry.
+
+    The payload is `Violation.as_dict()`, which is a *reading* of the value rather
+    than a constructor argument list: it spells `adoptable` (derived from
+    `changes`) and defaults `id`.  Both are reconstructed here rather than passed
+    through, so the round trip stays exactly as wide as the dataclass.
+    """
+    suggestion = payload.get("suggestion")
+    highlight = payload.get("highlight")
+    return Violation(
+        rule=str(payload["rule"]),
+        actual=float(payload["actual"]),
+        threshold=float(payload["threshold"]),
+        unit=str(payload["unit"]),
+        location=str(payload["location"]),
+        message=str(payload["message"]),
+        id=str(payload.get("id") or payload["rule"]),
+        highlight=None if highlight is None else dict(highlight),
+        suggestion=None if suggestion is None else _suggestion_from_dict(suggestion),
+    )
+
+
+def _suggestion_from_dict(payload: dict[str, Any]) -> FixSuggestion:
+    """`FixSuggestion` from its `as_dict()` form, minus the derived `adoptable`."""
+    return FixSuggestion(
+        violation_id=str(payload.get("violation_id") or ""),
+        parameter=str(payload.get("parameter") or ""),
+        label=str(payload.get("label") or ""),
+        before=payload.get("before"),
+        after=payload.get("after"),
+        changes={str(name): str(value) for name, value in (payload.get("changes") or {}).items()},
+        volume_before_mm3=float(payload.get("volume_before_mm3") or 0.0),
+        volume_after_mm3=(
+            None
+            if payload.get("volume_after_mm3") is None
+            else float(payload["volume_after_mm3"])
+        ),
+        mass_before_g=(
+            None if payload.get("mass_before_g") is None else float(payload["mass_before_g"])
+        ),
+        mass_after_g=(
+            None if payload.get("mass_after_g") is None else float(payload["mass_after_g"])
+        ),
+        mass_delta_g=(
+            None if payload.get("mass_delta_g") is None else float(payload["mass_delta_g"])
+        ),
+        message=str(payload.get("message") or ""),
+    )
 
 
 def check_wall_thickness(thickness_report: dict[str, Any]) -> list[Violation]:

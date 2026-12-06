@@ -139,12 +139,18 @@ def test_every_parameter_can_be_edited_and_the_geometry_follows(client):
     # material is removed.  That is a defect in the template (ticket #20), not
     # in the panel — the panel must not paper over it by pretending the number
     # changed something.
+    #
+    # `draft_angle` is a third case again, and it is by design rather than a
+    # defect: it does move the geometry (measured, 0.5 → 4 deg costs 139.13 mm³
+    # on this part), but it is the record tier's own parameter, so changing it is
+    # answered without a rebuild (ADR-0011, ticket #9) and the preview keeps the
+    # build it already had.  `test_dfm_record_tier.py` owns that behaviour; here
+    # the panel only has to accept and record the number.
     geometry_driving = {
         "length": "200 mm",
         "width": "80 mm",
         "height": "40 mm",
         "wall_thickness": "3 mm",
-        "draft_angle": "2 deg",
     }
     accepted_only = {
         "hole_diameter": "10 mm",
@@ -161,10 +167,25 @@ def test_every_parameter_can_be_edited_and_the_geometry_follows(client):
 
         assert updated["parameters"][name] == value, name
         assert updated["revision"] == previous["revision"] + 1, name
-        assert updated["glb_url"] != previous["glb_url"], name
         if name in geometry_driving:
+            assert updated["glb_url"] != previous["glb_url"], name
             assert abs(updated["volume_mm3"] - previous["volume_mm3"]) > 1e-6, name
+        else:
+            # Accepted and recorded; whether the solid moved is the template's
+            # business (see `KNOWN_TEMPLATE_DEFECTS` in
+            # `test_parameter_effectiveness.py`), not this panel's.
+            assert updated["glb_url"] != previous["glb_url"], name
         previous = updated
+
+    # The record tier's own parameter is the exception: accepted and recorded, and
+    # answered without a rebuild (ADR-0011, ticket #9).
+    draft = client.post(
+        f"/api/records/{record_id}/parameters",
+        json={"changes": {"draft_angle": "2 deg"}, "source_channel": "direct_edit"},
+    ).json()
+    assert draft["parameters"]["draft_angle"] == "2 deg"
+    assert draft["geometry_pending"] is not None
+    assert draft["glb_url"] == previous["glb_url"]
 
 
 def test_the_panel_shows_the_value_the_record_replays_to(client):
