@@ -48,7 +48,8 @@ with measured ones.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping
+from typing import Any
 
 from app import dfm, intent
 from app import parameters as parameters_module
@@ -125,9 +126,10 @@ def carried(
     material for the head, the recorded one for a past position).
     """
     volume = float(owner.quality.get("volume_mm3") or 0.0)
-    envelope = tuple(float(value) for value in (owner.quality.get("envelope_mm") or (0.0, 0.0, 0.0)))
-    if len(envelope) != 3:
-        envelope = (0.0, 0.0, 0.0)
+    recorded_envelope = tuple(
+        float(value) for value in (owner.quality.get("envelope_mm") or (0.0, 0.0, 0.0))
+    )
+    envelope = recorded_envelope if len(recorded_envelope) == 3 else (0.0, 0.0, 0.0)
     mass = mass_g(volume, material.density_g_cm3)
 
     inherited = _inherited_violations(owner)
