@@ -30,16 +30,32 @@ For frontend iteration, run `npm run dev` in `web/` (port 5173, `/api` proxied t
 ## Tests
 
 ```sh
-cd server && ../.venv/bin/python -m pytest        # 28 tests, real engine
-cd web && npx vitest run                          # 6 tests, preview state
-cd web && npx tsc --noEmit                        # type check
+set -a; . ./.env; set +a
+.venv/bin/python -m pytest        # whole repo: 59 tests
+.venv/bin/python -m pytest server/tests   # just the derivation service
+cd web && npx vitest run          # preview state (6 tests)
+cd web && npx tsc --noEmit        # type check
 ```
+
+Two suites live side by side, deliberately:
+
+* `tests/contract/` — the engine contract guard (ticket #3). It pins the
+  command-ID set, the command count and the parameter schema text of the
+  commands we use. This is the one sanctioned instance of testing an
+  implementation detail, because the engine *is* an external contract.
+* `server/tests/` — the derivation service (ticket #2), tested at seam A.
 
 **Nothing is mocked.** The backend tests start the real binary named by
 `SOLIDCRAFT_CLI` and assert against the numbers recorded in
 `docs/research/generator-packages-verification.md`. If `SOLIDCRAFT_CLI` is unset
 or missing, the engine-backed tests skip with that reason rather than silently
 passing.
+
+One deliberate asymmetry: `engine_contract.cli.resolve_engine_cli` (test-side)
+will resolve a relative path for convenience, while `Settings.from_env`
+(application) refuses anything but an absolute path. The application is the side
+that must not drift, so it is the strict one.
+
 
 ## Where the money is
 
