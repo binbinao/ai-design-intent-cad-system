@@ -163,6 +163,46 @@ def test_a_rejected_parameter_reports_the_reason_and_serves_no_geometry(client):
     assert len(log) == 1
 
 
+def test_a_timeout_surfaces_as_a_timeout_not_as_the_previous_geometry(
+    monkeypatch, engine_settings, repo_root, data_dir
+):
+    from app import main
+
+    settings = Settings(
+        solidcraft_cli=engine_settings["cli"],
+        solidcraft_version=engine_settings["version"],
+        derive_timeout_seconds=float(engine_settings["timeout"]),
+        data_dir=data_dir,
+        repo_root=repo_root,
+    )
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    client = TestClient(main.create_app())
+    created = client.post("/api/records", json={"template_id": "bracket"}).json()
+
+    impatient = Settings(
+        solidcraft_cli=settings.solidcraft_cli,
+        solidcraft_version=settings.solidcraft_version,
+        derive_timeout_seconds=0.001,
+        data_dir=settings.data_dir,
+        repo_root=settings.repo_root,
+    )
+    monkeypatch.setattr(main, "get_settings", lambda: impatient)
+
+    response = client.post(
+        f"/api/records/{created['record_id']}/parameters",
+        json={"changes": {"length": "240 mm"}},
+    )
+
+    assert response.status_code == 504
+    assert response.json()["failure"]["kind"] == "timeout"
+
+    # No revision 2 geometry exists to be mistaken for the new one.
+    assert client.get(f"/api/records/{created['record_id']}/preview/design-0002.glb").status_code == 404
+
+    log = client.get(f"/api/records/{created['record_id']}/changes").json()["changes"]
+    assert len(log) == 1
+
+
 def test_an_unknown_template_is_reported_by_name(client):
     response = client.post("/api/records", json={"template_id": "no-such-family"})
 
