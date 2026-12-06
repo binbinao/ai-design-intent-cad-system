@@ -135,7 +135,8 @@ def create_app() -> FastAPI:
             for name, spec in template.parameters.items()
         }
         # The starting line is derived first and written second, exactly like
-        # every later change: no line ever needs its quality patched in.
+        # every later change: no line ever needs its quality patched in, and the
+        # file is written once.
         entry = intent.prepare_change(
             paths.intent_file,
             template_id=template.template_id,
@@ -188,6 +189,9 @@ def create_app() -> FastAPI:
         changes = parameters.validate(template, request.changes)
         revised = {**current.parameters, **changes}
 
+        # Build first, append second. The log is append-only (ADR-0023), so a
+        # change that never became geometry must not be written at all — there is
+        # no "insert then delete" that keeps the history honest.
         entry = intent.prepare_change(
             paths.intent_file,
             template_id=template.template_id,
@@ -196,9 +200,7 @@ def create_app() -> FastAPI:
             parameters=revised,
             changed=changes,
             source=request.source_channel,
-            quality=current.quality,
         )
-        # Derived before appended: a change that cannot be built leaves no trace.
         derivation = _derive_entry(settings, paths, template, entry)
         entry = _with_quality(entry, derivation)
         intent.append_entry(paths.intent_file, entry)
@@ -543,6 +545,16 @@ def _history_entry(
         else round(payload["mass_after_g"] - payload["mass_before_g"], 2)
     )
     return payload
+
+
+def _drop_last_line(path: Path) -> None:
+    """Kept only for the one case where a line must not survive: never used.
+
+    Every write path derives before appending, so there is no half-recorded
+    change to undo. This function exists as a guard against someone
+    reintroducing the write-then-derive order without noticing the cost.
+    """
+    raise AssertionError("intent records are append-only; a failed change must never be written")
 
 
 app = create_app()

@@ -29,9 +29,7 @@ export type HistoryRow = {
   /** For an undo or redo: the line it reverses. */
   reverts: number | null;
   isLatest: boolean;
-};
-
-export type HistoryPanel = {
+};export type HistoryPanel = {
   recordId: string | null;
   rows: HistoryRow[];
   /** The position being shown, or null when there is no record yet. */
@@ -45,9 +43,14 @@ type ServerEntry = {
   sequence: number;
   recorded_at: string;
   kind?: string;
+  kind_hint?: string;
   source_channel: string;
   channel_label?: string;
+  template?: { id: string; version: string };
+  engine_version?: string;
   changed?: Record<string, string>;
+  parameters?: Record<string, string>;
+  quality?: Record<string, unknown>;
   mass_before_g?: number | null;
   mass_after_g?: number | null;
   mass_delta_g?: number | null;
@@ -55,7 +58,7 @@ type ServerEntry = {
   milestone_label?: string | null;
 };
 
-type ServerHistory = {
+export type ServerHistory = {
   record_id: string;
   latest_revision: number;
   can_undo: boolean;

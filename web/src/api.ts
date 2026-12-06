@@ -1,0 +1,188 @@
+/**
+ * The HTTP calls the UI makes, kept apart from the DOM.
+ *
+ * Everything here is plain fetch and JSON. No geometry is read, computed or
+ * repaired on this side: the server sends a GLB and we hand it to three.js.
+ */
+
+import type { Failure } from "./previewState";
+
+export type ParameterSpec = {
+  name: string;
+  type: string;
+  unit: string;
+  default: number | string;
+  min?: number;
+  max?: number;
+  values?: string[];
+};
+
+export type Template = {
+  id: string;
+  name: string;
+  version: string;
+  parameters: ParameterSpec[];
+};
+
+export type Violation = {
+  rule: string;
+  actual: number;
+  threshold: number;
+  unit: string;
+  location: string;
+  message: string;
+};
+
+export type Bom = {
+  material_grade: string;
+  density_g_cm3: number | null;
+  density_source: string;
+  mass_g: number | null;
+  volume_mm3: number;
+  envelope_mm: { x: number; y: number; z: number };
+  envelope_kind: string;
+};
+
+export type Revision = {
+  record_id: string;
+  revision: number;
+  /** True when this revision is the last line in the record. */
+  is_latest: boolean;
+  latest_revision: number;
+  template: { id: string; version: string };
+  parameters: Record<string, string>;
+  glb_url: string;
+  step_url: string;
+  envelope_mm: [number, number, number];
+  volume_mm3: number;
+  bom: Bom;
+  violations: Violation[];
+  engine_version: string;
+  /** Present only on a milestone's response. */
+  milestone?: { label: string };
+};
+
+export type HistoryEntry = {
+  sequence: number;
+  recorded_at: string;
+  kind: "change" | "milestone";
+  kind_hint: "change" | "milestone" | "revert";
+  source_channel: string;
+  channel_label: string;
+  template: { id: string; version: string };
+  engine_version: string;
+  changed: Record<string, string>;
+  parameters: Record<string, string>;
+  quality: Record<string, unknown>;
+  reverts_sequence: number | null;
+  milestone_label: string | null;
+  mass_before_g: number | null;
+  mass_after_g: number | null;
+  mass_delta_g: number | null;
+};
+
+export type History = {
+  record_id: string;
+  latest_revision: number;
+  can_undo: boolean;
+  can_redo: boolean;
+  entries: HistoryEntry[];
+};
+
+export type ChangeLine = {
+  sequence: number;
+  recorded_at: string;
+  source_channel: string;
+  template: { id: string; version: string };
+  engine_version: string;
+  changed: Record<string, string>;
+  parameters: Record<string, string>;
+  quality: Record<string, unknown>;
+};
+
+export class ApiFailure extends Error {
+  readonly failure: Failure;
+
+  constructor(failure: Failure) {
+    super(failure.message);
+    this.failure = failure;
+  }
+}
+
+async function readJson<T>(response: Response): Promise<T> {
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    const failure: Failure =
+      body && typeof body === "object" && "failure" in body
+        ? (body as { failure: Failure }).failure
+        : {
+            kind: `http_${response.status}`,
+            message: `服务端返回 ${response.status}`,
+          };
+    throw new ApiFailure(failure);
+  }
+  return body as T;
+}
+
+export async function fetchTemplates(): Promise<Template[]> {
+  const body = await readJson<{ templates: Template[] }>(await fetch("/api/templates"));
+  return body.templates;
+}
+
+export async function createRecord(templateId: string): Promise<Revision> {
+  const response = await fetch("/api/records", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ template_id: templateId }),
+  });
+  return readJson<Revision>(response);
+}
+
+export async function changeParameters(
+  recordId: string,
+  changes: Record<string, string>,
+): Promise<Revision> {
+  const response = await fetch(`/api/records/${recordId}/parameters`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ changes, source_channel: "direct_edit" }),
+  });
+  return readJson<Revision>(response);
+}
+
+export async function fetchChanges(recordId: string): Promise<ChangeLine[]> {
+  const body = await readJson<{ changes: ChangeLine[] }>(
+    await fetch(`/api/records/${recordId}/changes`),
+  );
+  return body.changes;
+}
+
+export async function fetchHistory(recordId: string): Promise<History> {
+  return readJson<History>(await fetch(`/api/records/${recordId}/history`));
+}
+
+export async function replayTo(recordId: string, position: number): Promise<Revision> {
+  return readJson<Revision>(await fetch(`/api/records/${recordId}/replay/${position}`));
+}
+
+export async function undo(recordId: string): Promise<Revision> {
+  return readJson<Revision>(
+    await fetch(`/api/records/${recordId}/undo`, { method: "POST" }),
+  );
+}
+
+export async function redo(recordId: string): Promise<Revision> {
+  return readJson<Revision>(
+    await fetch(`/api/records/${recordId}/redo`, { method: "POST" }),
+  );
+}
+
+export async function addMilestone(recordId: string, label: string): Promise<Revision> {
+  return readJson<Revision>(
+    await fetch(`/api/records/${recordId}/milestones`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ label }),
+    }),
+  );
+}

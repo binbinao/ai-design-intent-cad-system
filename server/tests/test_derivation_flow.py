@@ -135,9 +135,8 @@ def test_each_change_appends_one_line_recording_channel_time_engine_and_template
     assert entry["parameters"]["wall_thickness"] == "1.8 mm"
     assert entry["parameters"]["length"] == "120 mm"
 
-    # The mass the user was looking at when they made the change travels with it,
-    # together with the density it was computed from (ADR-0023).
-    assert entry["quality"]["mass_g"] == pytest.approx(before.bom.mass_g, abs=0.01)
+    # The density the line was computed with travels with it (ADR-0023), so the
+    # mass in the record can be checked after the fact.
     assert entry["quality"]["density_g_cm3"] == 1.36
     assert entry["quality"]["density_source"] == "builtin_table"
 

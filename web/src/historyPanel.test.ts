@@ -11,9 +11,10 @@ import {
   replayTarget,
   selectedEntry,
   withSelection,
+  type ServerHistory,
 } from "./historyPanel";
 
-const server = {
+const server: ServerHistory = {
   record_id: "abc123",
   latest_revision: 4,
   can_undo: true,
@@ -95,6 +96,13 @@ const server = {
 };
 
 describe("history rows", () => {
+  /** `noUncheckedIndexedAccess` is on, so indexing is checked; the fixtures fix the length. */
+  const row = (panel: ReturnType<typeof fromServer>, index: number) => {
+    const found = panel.rows[index];
+    if (!found) throw new Error(`no row ${index}`);
+    return found;
+  };
+
   it("lists every change in the order the log records", () => {
     const panel = fromServer(server);
 
@@ -115,19 +123,19 @@ describe("history rows", () => {
   it("shows the mass on both sides of a change, so the panel can show its cost", () => {
     const panel = fromServer(server);
 
-    expect(panel.rows[1].massBefore).toBe(56.74);
-    expect(panel.rows[1].massAfter).toBe(61.2);
-    expect(panel.rows[1].massDelta).toBe(4.46);
+    expect(row(panel, 1).massBefore).toBe(56.74);
+    expect(row(panel, 1).massAfter).toBe(61.2);
+    expect(row(panel, 1).massDelta).toBe(4.46);
   });
 
   it("marks an undo as a reversal of the line it names", () => {
     const panel = fromServer(server);
 
-    expect(panel.rows[3].reverts).toBe(2);
+    expect(row(panel, 3).reverts).toBe(2);
   });
 
   it("surfaces a milestone marker with its name and no parameter change", () => {
-    const milestone = fromServer(server).rows[2];
+    const milestone = row(fromServer(server), 2);
 
     expect(milestone.isMilestone).toBe(true);
     expect(milestone.label).toBe("方案 A:加厚版");
@@ -160,7 +168,9 @@ describe("choosing a position to replay to", () => {
     const panel = withSelection(fromServer(server), 1);
 
     expect(replayTarget(panel)).toBe(1);
-    expect(entryAt(withSelection(panel, latestPosition(panel)), 4)?.isLatest).toBe(true);
+    const latest = latestPosition(panel);
+    expect(latest).toBe(4);
+    expect(entryAt(withSelection(panel, latest ?? 0), 4)?.isLatest).toBe(true);
   });
 
   it("ignores a selection that is not a position in the log", () => {
