@@ -120,15 +120,51 @@ def derive(
     settings: Settings,
     replay_to: int | None = None,
 ) -> Derivation:
-    """Derive the design of `rfq` at `replay_to` (default: the last line)."""
+    """Derive the design of `rfq` at `replay_to` (default: the last line).
+
+    Which density is used depends on *which moment* is being shown, and the two
+    cases answer different questions:
+
+    * the latest state is the design **as it stands now**, so it is weighed with
+      the material the RFQ currently quotes — switching material has to show in
+      the weight immediately, even though the switch is not a design change;
+    * an earlier position is a **historical fact**, so it is weighed with the
+      density that line recorded (ADR-0018).  Using today's density would make
+      the recorded mass unreproducible, which is the one thing the per-line
+      density exists to prevent.
+    """
     entry = intent.replay(record_path, replay_to)
+    latest = intent.read_changes(record_path)[-1].sequence
     return derive_entry(
         entry=entry,
         template_dir=template_dir,
-        material=rfq.material,
+        material=material_for(entry, rfq, latest_sequence=latest),
         out_dir=out_dir,
         settings=settings,
         rfq=rfq,
+    )
+
+
+def material_for(
+    entry: intent.ChangeEntry, rfq: Rfq, *, latest_sequence: int
+) -> Material:
+    """The material to weigh `entry` with (see `derive`).
+
+    Falls back to the RFQ when the line predates the density being recorded, which
+    keeps an old record openable instead of making its mass permanently unknown.
+    """
+    if entry.sequence >= latest_sequence:
+        return rfq.material
+
+    recorded = entry.quality
+    grade = recorded.get("material_grade")
+    if not grade or "density_g_cm3" not in recorded:
+        return rfq.material
+    density = recorded.get("density_g_cm3")
+    return Material(
+        grade=str(grade),
+        density_g_cm3=None if density is None else float(density),
+        density_source=str(recorded.get("density_source") or ""),
     )
 
 

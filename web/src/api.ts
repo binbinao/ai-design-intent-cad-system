@@ -228,6 +228,40 @@ export async function attachIntentRecord(rfqId: string, recordId: string): Promi
   return readJson<RfqRaw>(response);
 }
 
+// -- material and density (ADR-0018) ---------------------------------------
+
+export type DensityRowPayload = { grade: string; density_g_cm3: number; source: string };
+
+export type MaterialTable = {
+  materials: DensityRowPayload[];
+  sources: Record<string, string>;
+};
+
+/** The built-in table, with each row's provenance. Public and engine-free. */
+export async function fetchMaterials(): Promise<MaterialTable> {
+  return readJson<MaterialTable>(await fetch("/api/materials"));
+}
+
+/**
+ * Record the material this RFQ quotes, and get the re-derived BOM back.
+ *
+ * `density_g_cm3` is *omitted* for a grade the table can answer for — the server
+ * looks it up so the record's provenance stays the table's. It is sent (possibly
+ * as `null`, meaning "grade confirmed, density not yet") when the user supplies
+ * the answer.
+ */
+export async function setMaterial(
+  rfqId: string,
+  request: { grade: string; density_g_cm3?: number | null },
+): Promise<Revision & { material: RfqRaw["material"]; rfq: RfqRaw }> {
+  const response = await fetch(`/api/rfqs/${rfqId}/material`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  return readJson<Revision & { material: RfqRaw["material"]; rfq: RfqRaw }>(response);
+}
+
 export async function fetchHistory(recordId: string): Promise<History> {
   return readJson<History>(await fetch(`/api/records/${recordId}/history`));
 }

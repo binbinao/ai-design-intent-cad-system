@@ -252,6 +252,30 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 }
 .measurements dt { color: var(--muted); }
 .measurements dd { margin: 0; font-variant-numeric: tabular-nums; }
+/* A density still owed makes every row it feeds provisional (ADR-0018). */
+.measurements dt.pending,
+.measurements dd.pending { color: var(--warn); }
+
+/* -- material and density ---------------------------------------------- */
+
+.material-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.material-actions .action { flex: 0 0 auto; }
+.density-table { margin: 4px 0 8px; font-size: 12px; }
+.density-table summary { cursor: pointer; color: var(--muted); }
+.bom-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.bom-table th,
+.bom-table td {
+  text-align: left;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+.bom-table th { color: var(--muted); font-weight: 500; }
 
 /* -- DFM --------------------------------------------------------------- */
 

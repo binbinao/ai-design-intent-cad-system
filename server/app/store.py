@@ -141,6 +141,20 @@ class RecordStore:
         _write_rfq(paths, updated)
         return updated
 
+    def update_material(self, paths: RecordPaths, material: Material) -> Rfq:
+        """Replace the RFQ's material, touching only `rfq.json`.
+
+        Swapping the material is not a design change (ADR-0024): the geometry is
+        the same, so the change log is deliberately left alone.  The *next*
+        derivation records the density it used in the quality attributes it
+        writes (ADR-0018/0023), which is what keeps an older line's mass
+        reproducible after the material moves on.
+        """
+        current = self.rfq(paths)
+        updated = replace(current, material=material)
+        _write_rfq(paths, updated)
+        return updated
+
     def add_unmet_requirement(
         self, paths: RecordPaths, *, text: str, reason: str
     ) -> Rfq:

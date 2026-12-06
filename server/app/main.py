@@ -34,21 +34,20 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app import intent, parameters
-from app.deriver import derive, derive_entry, derive_parameters
+from app import materials as materials_module
+from app.deriver import derive, derive_entry, derive_parameters, material_for
 from app.errors import DerivationFailure, ErrorKind
+from app.materials import table as materials_table
 from app.rfq import Customer, Material, Rfq
 from app.settings import Settings
 from app.store import RecordPaths, RecordStore
 from app.template import Template, load_template
 
-#: The MVP's starting material.  Free-text grade plus a table lookup is a later
-#: ticket; until then the density's provenance says exactly where it came from,
-#: which is the part the BOM must not lose (ADR-0018).
-DEFAULT_MATERIAL = Material(
-    grade="PA66-GF30",
-    density_g_cm3=1.36,
-    density_source="builtin_table",
-)
+#: The MVP's starting material.  Resolved through the built-in table rather than
+#: written out here, so a newly created RFQ cannot quote a density the table
+#: would disagree with (ADR-0018: the table is the one place a looked-up density
+#: comes from, and its provenance is the table's).
+DEFAULT_MATERIAL = materials_module.resolve_material("PA66-GF30", None)
 
 _STATUS_BY_KIND = {
     ErrorKind.ENGINE_UNCONFIGURED: 503,
@@ -132,6 +131,21 @@ class CustomerPatchRequest(BaseModel):
 
 class AttachIntentRecordRequest(BaseModel):
     record_id: str
+
+
+class MaterialRequest(BaseModel):
+    """A free-text grade, and a density only when the user is supplying one.
+
+    The presence of `density_g_cm3` is itself meaningful, which is why this model
+    distinguishes "absent" from "present and null" (see the route).  Absent means
+    "look it up, and ask me if you cannot"; present means "this is my answer",
+    and `null` is a legitimate answer: the grade is confirmed but its density is
+    not yet.  ADR-0018 allows that state — it just switches every weight output
+    off rather than filling in a guessed number.
+    """
+
+    grade: str
+    density_g_cm3: float | None = None
 
 
 class UnmetRequirementRequest(BaseModel):
@@ -234,6 +248,64 @@ def create_app() -> FastAPI:
         paths = store.get(rfq_id)
         store.attach_intent_record(paths, request.record_id)
         return _rfq_payload(paths, store.rfq(paths))
+
+    @app.get("/api/materials")
+    def materials() -> dict[str, Any]:
+        """The built-in density table, with each row's provenance (ADR-0018).
+
+        Public and engine-free: it is a static asset, and the material form has
+        to be able to show "these are the grades we can look up" before the user
+        types anything.
+        """
+        return {
+            "materials": materials_table(),
+            "sources": materials_module.SOURCE_LABELS,
+        }
+
+    @app.put("/api/rfqs/{rfq_id}/material")
+    def set_material(rfq_id: str, request: MaterialRequest) -> dict[str, Any]:
+        """Record the material this RFQ quotes, and re-derive the BOM.
+
+        Two rules meet here.  ADR-0018: the grade is free text, the density comes
+        from the built-in table, and a grade the table does not know is refused
+        until the user supplies the density — the system never guesses one.
+        ADR-0024: the material belongs to the RFQ, so this writes `rfq.json` and
+        appends nothing to the change log.  Swapping the material is not a change
+        of *design*.
+
+        The existing GLBs are already on disk, but their BOM lives in the
+        payload, not in the file, so the answer is derived afresh with the new
+        material: the weight a user reads must be the weight of the material the
+        RFQ now quotes.
+        """
+        settings = get_settings()
+        store = _store(settings)
+        paths = store.get(rfq_id)
+
+        density = request.density_g_cm3
+        if density is None and "density_g_cm3" not in request.model_fields_set:
+            # Not supplied at all: look it up, and refuse if the table cannot
+            # answer.  An explicit `null` means the user is telling us the grade
+            # is real but its density is not confirmed yet — recorded as such,
+            # with every density-derived output switched off.
+            material = materials_module.resolve_material(request.grade, None)
+        elif density is None:
+            material = materials_module.unconfirmed_material(request.grade)
+        else:
+            material = materials_module.resolve_material(request.grade, density)
+        store.update_material(paths, material)
+
+        entries = intent.read_changes(paths.intent_file)
+        current = entries[-1]
+        template = load_template(_template_dir(settings, current.template_id))
+        derivation = _derive_entry(settings, paths, template, current, material=material)
+        payload = _record_payload(
+            paths, derivation, template, current.sequence, entries=entries
+        )
+        payload["material"] = material.as_dict()
+        payload["material_label"] = materials_module.source_label(material.density_source)
+        payload["rfq"] = _rfq_payload(paths, store.rfq(paths))
+        return payload
 
     @app.post("/api/rfqs/{rfq_id}/unmet-requirements", status_code=201)
     def record_unmet_requirement(
@@ -350,7 +422,18 @@ def create_app() -> FastAPI:
         entries = intent.read_changes(paths.intent_file)
         entry = intent.replay(paths.intent_file, position)
         template = load_template(_template_dir(settings, entry.template_id))
-        derivation = _derive_entry(settings, paths, template, entry)
+        # A past position is weighed with the density its own line recorded
+        # (ADR-0018), so the mass on screen matches the mass in the log — even
+        # after the RFQ has moved on to another material.
+        derivation = _derive_entry(
+            settings,
+            paths,
+            template,
+            entry,
+            material=material_for(
+                entry, _store(settings).rfq(paths), latest_sequence=entries[-1].sequence
+            ),
+        )
         return _record_payload(
             paths, derivation, template, entry.sequence, entries=entries
         )

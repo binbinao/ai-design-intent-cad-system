@@ -26,13 +26,17 @@ import {
   createRecord,
   editCustomer,
   fetchHistory,
+  fetchMaterials,
   fetchRfq,
   fetchTemplates,
   redo as redoRecord,
   replayTo,
+  setMaterial,
   undo as undoRecord,
+  type MaterialTable,
   type Revision,
 } from "./api";
+import { bomRows } from "./bomView";
 import {
   activeHighlightMaterials,
   geometryCheck,
@@ -69,6 +73,7 @@ import {
   type Row,
   type Template,
 } from "./parameterPanel";
+import { materialForm, materialRequest, type DensityRow } from "./materialForm";
 import {
   empty,
   failed,
@@ -111,6 +116,38 @@ root.innerHTML = `
         </label>
       </form>
       <p id="rfq-error" class="error" role="alert" hidden></p>
+
+      <h3 class="subhead">材料与密度</h3>
+      <form id="material-form" class="parameter-form">
+        <label class="parameter">
+          <span class="parameter-name">材料牌号</span>
+          <input name="grade" autocomplete="off" placeholder="例如 PA66-GF30、PP-T20" />
+          <span class="parameter-hint">自由填写;内置表能查到的会自动带出密度</span>
+        </label>
+        <label class="parameter">
+          <span class="parameter-name">密度</span>
+          <input name="density" autocomplete="off" inputmode="decimal" placeholder="g/cm³" />
+          <span class="parameter-hint">内置表查不到时才需要填;不填不会给出重量</span>
+        </label>
+        <div class="material-actions">
+          <button id="material-submit" type="submit" class="action" disabled>应用材料</button>
+          <button id="material-pending" type="button" class="action" hidden>
+            牌号确认,密度待定
+          </button>
+        </div>
+        <p id="material-notice" class="hint" aria-live="polite"></p>
+        <p id="material-error" class="error" role="alert" hidden></p>
+      </form>
+      <details class="density-table">
+        <summary>内置密度表(牌号 → 密度 → 出处)</summary>
+        <table class="bom-table">
+          <thead>
+            <tr><th>牌号</th><th>密度 (g/cm³)</th><th>出处</th></tr>
+          </thead>
+          <tbody id="density-rows"></tbody>
+        </table>
+      </details>
+
       <h3 class="subhead">未满足需求</h3>
       <ul id="unmet-requirements" class="violations"></ul>
       <form id="unmet-form" class="parameter-form">
@@ -195,6 +232,12 @@ const customerFormEl = must<HTMLFormElement>("#customer-form");
 const rfqErrorEl = must<HTMLParagraphElement>("#rfq-error");
 const unmetEl = must<HTMLUListElement>("#unmet-requirements");
 const unmetFormEl = must<HTMLFormElement>("#unmet-form");
+const materialFormEl = must<HTMLFormElement>("#material-form");
+const materialSubmitEl = must<HTMLButtonElement>("#material-submit");
+const materialPendingEl = must<HTMLButtonElement>("#material-pending");
+const materialNoticeEl = must<HTMLParagraphElement>("#material-notice");
+const materialErrorEl = must<HTMLParagraphElement>("#material-error");
+const densityRowsEl = must<HTMLTableSectionElement>("#density-rows");
 
 let viewer: Viewer | null = null;
 /** The parameter panel: the record's numbers, the user's drafts, its refusals. */
@@ -211,6 +254,8 @@ let history: HistoryPanel = emptyHistory();
  */
 let latest: Revision | null = null;
 let rfq: RfqReadModel | null = null;
+/** The built-in density table, fetched once; empty until then. */
+let materialTable: MaterialTable | null = null;
 /** Which violation row the user picked; drives the patch lit up in the model. */
 let selectedViolation: string | null = null;
 /**
@@ -258,6 +303,9 @@ function renderRfq(): void {
   if (!rfq) {
     rfqDesignEl.textContent = "正在创建 RFQ…";
     unmetEl.innerHTML = "";
+    materialNoticeEl.textContent = "";
+    materialSubmitEl.disabled = true;
+    materialPendingEl.hidden = true;
     return;
   }
 
@@ -270,6 +318,9 @@ function renderRfq(): void {
   if (nameInput) nameInput.value = rfq.customer.name;
   if (contactInput) contactInput.value = rfq.customer.contact;
   if (noteInput) noteInput.value = rfq.customer.note;
+
+  renderMaterial();
+  renderDensityTable();
 
   unmetEl.innerHTML = "";
   if (summary.unmetRequirements.length === 0) {
@@ -336,6 +387,116 @@ async function addUnmet(): Promise<void> {
         : { kind: "network", message: (error as Error).message };
     rfqErrorEl.hidden = false;
     rfqErrorEl.textContent = failure.message;
+  }
+}
+
+/**
+ * The material form's own state, recomputed from the two boxes and the table.
+ *
+ * Nothing is remembered between renders: whether the density box is required is
+ * a function of the grade and the table, so re-deriving it on every keystroke is
+ * always right, and a stale "needs density" flag can never hide a submit.
+ */
+function currentMaterialForm() {
+  const grade = (materialFormEl.elements.namedItem("grade") as HTMLInputElement | null)?.value ?? "";
+  const density =
+    (materialFormEl.elements.namedItem("density") as HTMLInputElement | null)?.value ?? "";
+  return materialForm(grade, density, (materialTable?.materials ?? []) as DensityRow[]);
+}
+
+/**
+ * Render the material form: the grade the RFQ holds, and whether a density is owed.
+ *
+ * The density box is *enabled* only when the table cannot answer — a user should
+ * not be able to type a number beside a looked-up grade and have it silently
+ * become the figure behind the weight.
+ */
+function renderMaterial(): void {
+  if (!rfq) {
+    materialNoticeEl.textContent = "";
+    materialSubmitEl.disabled = true;
+    return;
+  }
+
+  const gradeInput = materialFormEl.elements.namedItem("grade") as HTMLInputElement | null;
+  const densityInput = materialFormEl.elements.namedItem("density") as HTMLInputElement | null;
+  const holding = rfq.material;
+
+  // Show what the RFQ holds until the user starts typing: the grade they have,
+  // and the density they have (or a blank when it is still unknown).
+  if (gradeInput && document.activeElement !== gradeInput) {
+    gradeInput.value = holding.grade;
+  }
+  if (densityInput && document.activeElement !== densityInput) {
+    densityInput.value =
+      holding.densityGCm3 === null ? "" : String(holding.densityGCm3);
+  }
+  if (densityInput) densityInput.disabled = false;
+
+  const state = currentMaterialForm();
+  materialSubmitEl.disabled = !state.canSubmit;
+  // A density the table cannot supply, with none typed: the honest next step is
+  // "record the grade now, fill the density when the data sheet arrives".
+  materialPendingEl.hidden = !(state.needsDensity && state.densityGCm3 === null);
+
+  materialNoticeEl.textContent = state.notice;
+  materialErrorEl.hidden = state.error === null;
+  materialErrorEl.textContent = state.error ?? "";
+}
+
+/** The built-in table, with each row's grade → density → provenance. */
+function renderDensityTable(): void {
+  if (!materialTable) return;
+  densityRowsEl.innerHTML = "";
+  for (const row of materialTable.materials) {
+    const tr = document.createElement("tr");
+    const grade = document.createElement("td");
+    grade.textContent = row.grade;
+    const density = document.createElement("td");
+    density.textContent = String(row.density_g_cm3);
+    const source = document.createElement("td");
+    source.textContent = row.source;
+    tr.append(grade, density, source);
+    densityRowsEl.append(tr);
+  }
+}
+
+/**
+ * Apply the material the form currently describes.
+ *
+ * `pending` is the deliberate "grade confirmed, density not yet" path: it sends
+ * an explicit null, and the BOM then reports no weight rather than a guess.
+ */
+async function saveMaterial(options: { pending?: boolean } = {}): Promise<void> {
+  if (!rfq) return;
+  const state = currentMaterialForm();
+  if (!state.canSubmit && !options.pending) {
+    renderMaterial();
+    return;
+  }
+
+  materialErrorEl.hidden = true;
+  materialSubmitEl.disabled = true;
+  try {
+    const updated = await setMaterial(rfq.rfqId, materialRequest(state, options));
+    // The material belongs to the RFQ (ADR-0024), so the *document* is what came
+    // back changed; the design's revision did not move and the log did not grow.
+    rfq = fromServer(updated.rfq);
+    latest = updated;
+    panel = adopt(updated);
+    present(updated);
+    renderMaterial();
+    renderRfq();
+    renderParameters();
+    renderHistory();
+  } catch (error) {
+    const failure =
+      error instanceof ApiFailure
+        ? error.failure
+        : { kind: "network", message: (error as Error).message };
+    materialErrorEl.hidden = false;
+    materialErrorEl.textContent = failure.message;
+    materialSubmitEl.disabled = false;
   }
 }
 
@@ -704,28 +865,24 @@ function formatMass(value: number | null): string {
 }
 
 function renderDetails(current: Revision): void {
-  const { bom } = current;
   measurementsEl.innerHTML = "";
-  const entries: [string, string][] = [
-    ["包络(轴对齐包围盒)", `${bom.envelope_mm.x} × ${bom.envelope_mm.y} × ${bom.envelope_mm.z} mm`],
-    ["体积", `${bom.volume_mm3.toFixed(2)} mm³`],
-    ["材料", bom.material_grade],
-    [
-      "密度",
-      bom.density_g_cm3 === null
-        ? "未提供"
-        : `${bom.density_g_cm3} g/cm³ (${bom.density_source})`,
-    ],
-    ["重量", bom.mass_g === null ? "缺少密度,不可用" : `${bom.mass_g.toFixed(2)} g`],
-    ["引擎", current.engine_version],
-  ];
-  for (const [term, value] of entries) {
+  // The BOM's rows are decided in `bomView` — including the two claims that
+  // matter most here: no number at all when the density is missing (ADR-0018),
+  // and the envelope always labelled an axis-aligned bounding box (ADR-0020).
+  for (const row of bomRows(current.bom)) {
     const dt = document.createElement("dt");
-    dt.textContent = term;
+    dt.textContent = row.term;
+    if (row.pending) dt.classList.add("pending");
     const dd = document.createElement("dd");
-    dd.textContent = value;
+    dd.textContent = row.value;
+    if (row.pending) dd.classList.add("pending");
     measurementsEl.append(dt, dd);
   }
+  const engineTerm = document.createElement("dt");
+  engineTerm.textContent = "引擎";
+  const engineValue = document.createElement("dd");
+  engineValue.textContent = current.engine_version;
+  measurementsEl.append(engineTerm, engineValue);
 }
 
 function renderViolations(current: Revision): void {
@@ -1055,10 +1212,26 @@ async function bootstrap(): Promise<void> {
     void addUnmet();
   });
 
+  // The material form writes to the container too (ADR-0024/0018): a grade is
+  // free text, the density is looked up or supplied, never guessed.
+  materialFormEl.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void saveMaterial();
+  });
+  for (const name of ["grade", "density"]) {
+    const input = materialFormEl.elements.namedItem(name);
+    if (input instanceof HTMLInputElement) {
+      input.addEventListener("input", () => renderMaterial());
+    }
+  }
+  materialPendingEl.addEventListener("click", () => void saveMaterial({ pending: true }));
+
   renderAll();
 
   try {
     const templates = await fetchTemplates();
+    materialTable = await fetchMaterials();
+    renderDensityTable();
     templatesEl.innerHTML = "";
     for (const entry of templates) {
       const button = document.createElement("button");
