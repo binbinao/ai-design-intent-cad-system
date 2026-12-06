@@ -42,12 +42,13 @@ describe("violation rows", () => {
     const rows = violationRows([WALL, DRAFT]);
 
     expect(rows.map((row) => row.id)).toEqual([WALL.id, DRAFT.id]);
-    expect(rows[0].highlightMaterial).toBe(WALL.highlight!.material);
-    expect(rows[0].highlighted).toBe(true);
+    expect(rows[0]?.highlightMaterial).toBe(WALL.highlight?.material);
+    expect(rows[0]?.highlighted).toBe(true);
   });
 
   it("quotes the actual value and the threshold, so the row says both", () => {
     const [row] = violationRows([WALL]);
+    if (!row) throw new Error("expected one row");
 
     expect(row.actualText).toBe("1.50 mm");
     expect(row.thresholdText).toBe("2 mm");
@@ -58,6 +59,7 @@ describe("violation rows", () => {
 
   it("marks a record-tier violation as having nowhere to point in the model", () => {
     const [row] = violationRows([DRAFT]);
+    if (!row) throw new Error("expected one row");
 
     expect(row.highlightMaterial).toBeNull();
     expect(row.highlighted).toBe(false);

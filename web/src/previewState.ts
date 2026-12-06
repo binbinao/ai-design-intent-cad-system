@@ -26,12 +26,15 @@ export type Failure = {
 /** Structural copy of a violation, so this module stays renderer-free. */
 export type Highlight = {
   body: string;
-  face: number;
+  /** Null when the engine named a face this build does not expose. */
+  face: number | null;
   point: [number, number, number];
+  /** The material name the highlighted patch is painted under in the GLB. */
   material: string;
 };
 
 export type Violation = {
+  /** Stable across a re-derivation of the same design; keys a list row. */
   id: string;
   rule: string;
   actual: number;
@@ -39,7 +42,7 @@ export type Violation = {
   unit: string;
   location: string;
   message: string;
-  /** Null for the record tier, which judges a parameter and has no face. */
+  /** Null for a record-tier violation, which has no face to point at. */
   highlight: Highlight | null;
 };
 
