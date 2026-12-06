@@ -23,6 +23,7 @@ class ErrorKind(StrEnum):
     UNSUPPORTED = "unsupported"
     UNKNOWN_COMMAND = "unknown_command"
     CORRUPT_RECORD = "corrupt_record"
+    TEMPLATE_NOT_FOUND = "template_not_found"
     EXPORT_FAILED = "export_failed"
 
 
@@ -33,22 +34,38 @@ class DerivationFailure(Exception):
     own wording while still being driven by an exact cause.  A failure is never
     allowed to fall back to a previous result: the caller must surface it.
 
+    `fields` carries machine-readable specifics for the cases the UI needs to
+    act on structurally (which parameter, what value, what range) so that
+    highlighting a form field never depends on parsing prose.
+
     This is a plain exception rather than a frozen dataclass because Python
     assigns `__traceback__` while the exception propagates.
     """
 
-    def __init__(self, kind: ErrorKind, message: str, detail: str = "") -> None:
+    def __init__(
+        self,
+        kind: ErrorKind,
+        message: str,
+        detail: str = "",
+        fields: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.kind = kind
         self.message = message
         self.detail = detail
+        self.fields = dict(fields or {})
 
     def __str__(self) -> str:
         return self.message
 
     @property
-    def as_dict(self) -> dict[str, str]:
-        return {"kind": self.kind.value, "message": self.message, "detail": self.detail}
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "kind": self.kind.value,
+            "message": self.message,
+            "detail": self.detail,
+            "fields": self.fields,
+        }
 
 
 #: Engine error strings are unstructured; only these prefixes are contractual.
