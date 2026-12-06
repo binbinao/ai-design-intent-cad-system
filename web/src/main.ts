@@ -14,19 +14,33 @@
 
 import {
   ApiFailure,
+  addMilestone,
   addUnmetRequirement,
   changeParameters,
-  createRfq,
+  createRecord,
   editCustomer,
-  fetchChanges,
-  fetchRevision,
+  fetchHistory,
   fetchRfq,
   fetchTemplates,
-  type ChangeLine,
+  redo as redoRecord,
+  replayTo,
+  undo as undoRecord,
   type ParameterSpec,
   type Revision,
   type Template,
 } from "./api";
+import {
+  canRedo,
+  canUndo,
+  emptyHistory,
+  historyFromServer,
+  isViewingHistory,
+  latestPosition,
+  replayTarget,
+  selectedEntry,
+  withSelection,
+  type HistoryPanel,
+} from "./historyPanel";
 import {
   activeHighlightMaterials,
   geometryCheck,
@@ -35,7 +49,7 @@ import {
   type ViolationRow,
 } from "./dfmPresentation";
 import { empty, failed, startLoading, succeeded, visibleModel, type PreviewState } from "./previewState";
-import { fromServer, summarise, type RfqReadModel } from "./rfqView";
+import { fromServer as rfqFromServer, summarise, type RfqReadModel } from "./rfqView";
 import { createViewer, type Viewer } from "./viewer";
 
 const root = document.querySelector<HTMLDivElement>("#app");
@@ -112,7 +126,16 @@ root.innerHTML = `
     </section>
 
     <section class="panel log" aria-label="意图记录">
-      <h2>意图记录</h2>
+      <div class="log-head">
+        <h2>意图记录</h2>
+        <div class="log-actions">
+          <button id="undo" type="button" class="action" disabled>撤销</button>
+          <button id="redo" type="button" class="action" disabled>重做</button>
+          <button id="milestone" type="button" class="action">标记方案分界</button>
+          <button id="back-to-latest" type="button" class="action" hidden>回到最新</button>
+        </div>
+      </div>
+      <p id="log-hint" class="hint"></p>
       <ol id="changes" class="changes"></ol>
     </section>
   </main>
@@ -129,6 +152,11 @@ const violationsEl = must<HTMLUListElement>("#violations");
 const dfmSummaryEl = must<HTMLParagraphElement>("#dfm-summary");
 const dfmCheckEl = must<HTMLParagraphElement>("#dfm-check");
 const changesEl = must<HTMLOListElement>("#changes");
+const logHintEl = must<HTMLParagraphElement>("#log-hint");
+const undoEl = must<HTMLButtonElement>("#undo");
+const redoEl = must<HTMLButtonElement>("#redo");
+const milestoneEl = must<HTMLButtonElement>("#milestone");
+const backToLatestEl = must<HTMLButtonElement>("#back-to-latest");
 const canvas = must<HTMLCanvasElement>("#canvas");
 const rfqDesignEl = must<HTMLParagraphElement>("#rfq-design");
 const customerFormEl = must<HTMLFormElement>("#customer-form");
@@ -141,6 +169,10 @@ let template: Template | null = null;
 let revision: Revision | null = null;
 let rfq: RfqReadModel | null = null;
 let preview: PreviewState = empty();
+/** The history panel's state; the log is the truth, this is its view. */
+let history: HistoryPanel = emptyHistory();
+/** The revision the panel is currently showing, which may be a past one. */
+let shown: Revision | null = null;
 let inFlight = 0;
 /** Which violation row the user picked; drives the patch lit up in the model. */
 let selectedViolation: string | null = null;
@@ -215,7 +247,7 @@ async function saveCustomer(): Promise<void> {
 
   rfqErrorEl.hidden = true;
   try {
-    rfq = fromServer(await editCustomer(rfq.rfqId, fields));
+    rfq = rfqFromServer(await editCustomer(rfq.rfqId, fields));
     renderRfq();
   } catch (error) {
     const failure = error instanceof ApiFailure
@@ -236,7 +268,7 @@ async function addUnmet(): Promise<void> {
 
   rfqErrorEl.hidden = true;
   try {
-    rfq = fromServer(await addUnmetRequirement(rfq.rfqId, { text }));
+    rfq = rfqFromServer(await addUnmetRequirement(rfq.rfqId, { text }));
     unmetFormEl.reset();
     renderRfq();
     // The design did not change, so the change log is deliberately not reloaded.
@@ -276,8 +308,10 @@ function renderPreview(): void {
       overlayEl.append(detail);
     }
   } else if (preview.status === "ready") {
-    previewStatusEl.textContent = `已更新到第 ${preview.revision} 版`;
-    previewStatusEl.dataset.tone = "ready";
+    previewStatusEl.textContent = isViewingHistory(history)
+      ? `正在查看第 ${preview.revision} 条之后的状态(非最新)`
+      : `已更新到第 ${preview.revision} 版`;
+    previewStatusEl.dataset.tone = isViewingHistory(history) ? "history" : "ready";
     overlayEl.hidden = true;
   } else {
     previewStatusEl.textContent = "尚未推导";
@@ -324,12 +358,15 @@ function describeRange(spec: ParameterSpec): string {
 }
 
 function renderParameters(): void {
-  if (!template || !revision) {
+  if (!template || !shown) {
     formEl.innerHTML = "";
     return;
   }
 
-  templateNameEl.textContent = `${template.name} · 模板版本 ${template.version}`;
+  const viewingPast = isViewingHistory(history);
+  templateNameEl.textContent = viewingPast
+    ? `${template.name} · 正在查看第 ${shown.revision} 条之后的状态(只读)`
+    : `${template.name} · 模板版本 ${template.version}`;
   formEl.innerHTML = "";
 
   for (const spec of template.parameters) {
@@ -345,9 +382,12 @@ function renderParameters(): void {
     const input = document.createElement("input");
     input.id = id;
     input.name = spec.name;
-    input.value = revision.parameters[spec.name] ?? "";
+    input.value = shown.parameters[spec.name] ?? "";
     input.autocomplete = "off";
     input.spellcheck = false;
+    // Editing while looking at a past revision would silently fork the record,
+    // so the panel states the rule instead of quietly doing something surprising.
+    input.disabled = viewingPast;
     input.addEventListener("change", () => void commit(spec.name, input.value));
 
     const hint = document.createElement("span");
@@ -369,26 +409,12 @@ async function commit(name: string, value: string): Promise<void> {
   try {
     const next = await changeParameters(revision.record_id, { [name]: value });
     revision = next;
-    setPreview(succeeded(preview, {
-      revision: next.revision,
-      glbUrl: next.glb_url,
-      envelopeMm: next.envelope_mm,
-      violations: next.violations,
-    }));
-    renderParameters();
-    renderDetails(next);
-    renderViolations(next);
-    await refreshLog(next.record_id);
+    showRevision(next);
+    await refreshHistory(next.record_id);
   } catch (error) {
-    const failure = error instanceof ApiFailure
-      ? error.failure
-      : { kind: "network", message: (error as Error).message };
-    setPreview(failed(preview, failure, revision.revision + 1));
-    parameterErrorEl.hidden = false;
-    parameterErrorEl.textContent = failure.message;
-    // Put the field back to the value that actually exists, so the form never
-    // shows a number the design does not have.
-    renderParameters();
+    // The form must go back to the value that actually exists, so it never shows
+    // a number the design does not have.
+    reportFailure(error, revision.revision + 1);
   } finally {
     inFlight -= 1;
   }
@@ -505,32 +531,215 @@ function markSelectedRow(): void {
   }
 }
 
-async function refreshLog(recordId: string): Promise<void> {
-  const lines: ChangeLine[] = await fetchChanges(recordId);
+async function refreshHistory(recordId: string): Promise<void> {
+  const payload = await fetchHistory(recordId);
+  history = historyFromServer(payload);
+  renderHistory();
+}
+
+function renderHistory(): void {
   changesEl.innerHTML = "";
-  for (const line of lines) {
+
+  const selected = selectedEntry(history);
+  const viewingPast = isViewingHistory(history);
+  backToLatestEl.hidden = !viewingPast;
+  undoEl.disabled = !canUndo(history);
+  redoEl.disabled = !canRedo(history);
+
+  if (history.rows.length === 0) {
+    logHintEl.textContent = "";
+    return;
+  }
+
+  logHintEl.textContent = viewingPast
+    ? `正在查看第 ${selected?.position} 条变更之后的状态;设计本身没有被改动。`
+    : "按时间顺序,最新在最下。点任意一条可把设计回放到那一刻。";
+  logHintEl.dataset.tone = viewingPast ? "history" : "";
+
+  for (const row of history.rows) {
     const item = document.createElement("li");
     item.className = "change";
+    if (row.position === history.selected) item.classList.add("selected");
+    if (row.isMilestone) item.classList.add("milestone");
+
     const head = document.createElement("div");
     head.className = "change-head";
-    head.textContent = `#${line.sequence} · ${line.recorded_at} · ${line.source_channel}`;
-    const changed = document.createElement("div");
-    changed.className = "change-body";
-    changed.textContent = Object.entries(line.changed)
-      .map(([key, value]) => `${key} → ${value}`)
-      .join(", ") || "(模板默认值)";
+
+    const position = document.createElement("span");
+    position.className = "change-position";
+    position.textContent = `#${row.position}`;
+
+    const channel = document.createElement("span");
+    channel.className = "change-channel";
+    channel.dataset.channel = row.sourceChannel;
+    channel.textContent = row.channelLabel;
+
+    const time = document.createElement("span");
+    time.className = "change-time";
+    time.textContent = row.recordedAt.replace("T", " ").replace("Z", " UTC");
+
+    head.append(position, channel, time);
+
+    const body = document.createElement("div");
+    body.className = "change-body";
+    if (row.isMilestone) {
+      body.textContent = `方案分界:${row.label ?? "(未命名)"}`;
+    } else {
+      const edits = Object.entries(row.changed)
+        .map(([key, value]) => `${key} → ${value}`)
+        .join(", ");
+      body.textContent = edits || "(模板默认值)";
+      if (row.reverts !== null) {
+        body.append(` · 针对 #${row.reverts}`);
+      }
+    }
+
     const meta = document.createElement("div");
     meta.className = "change-meta";
-    const mass = line.quality?.["mass_g"];
-    meta.textContent = [
-      `引擎 ${line.engine_version}`,
-      `模板 ${line.template.version}`,
-      typeof mass === "number" ? `重量 ${mass.toFixed(2)} g` : "重量不可用",
-    ].join(" · ");
-    item.append(head, changed, meta);
+    meta.textContent = massSentence(row.massBefore, row.massAfter, row.isMilestone);
+    if (row.isMilestone) meta.classList.add("no-change");
+
+    const jump = document.createElement("button");
+    jump.type = "button";
+    jump.className = "change-jump";
+    jump.textContent = row.position === history.selected ? "正在显示" : "回放到这里";
+    jump.disabled = row.position === history.selected;
+    jump.addEventListener("click", () => void jumpTo(row.position));
+
+    item.append(head, body, meta, jump);
     changesEl.append(item);
   }
-  changesEl.scrollTop = changesEl.scrollHeight;
+
+  changesEl.scrollTop = viewingPast ? 0 : changesEl.scrollHeight;
+}
+
+/**
+ * "重量 56.74 g → 103.66 g(增加 46.92 g)" — the cost of a change, in the words
+ * the customer's question ("why is this wall 2.5 mm") actually needs.
+ */
+function massSentence(before: number | null, after: number | null, isMarker: boolean): string {
+  if (before === null && after === null) return "重量不可用(缺密度)";
+  if (before === null) return `重量 ${formatMass(after)}`;
+  if (after === null) return `重量 ${formatMass(before)} → 不可用`;
+  if (isMarker || Math.abs(after - before) < 0.005) {
+    return `重量 ${formatMass(after)}(未变化)`;
+  }
+  const delta = after - before;
+  const verb = delta > 0 ? "增加" : "减少";
+  return `重量 ${formatMass(before)} → ${formatMass(after)}(${verb} ${formatMass(Math.abs(delta))})`;
+}
+
+function formatMass(value: number | null): string {
+  return value === null ? "不可用" : `${value.toFixed(2)} g`;
+}
+
+async function jumpTo(position: number): Promise<void> {
+  if (!revision) return;
+
+  history = withSelection(history, position);
+  const target = replayTarget(history);
+  if (target === null) return;
+
+  inFlight += 1;
+  setPreview(startLoading(preview, target));
+  try {
+    const past = await replayTo(revision.record_id, target);
+    showRevision(past);
+    renderHistory();
+  } catch (error) {
+    reportFailure(error, target);
+  } finally {
+    inFlight -= 1;
+  }
+}
+
+async function backToLatest(): Promise<void> {
+  if (!revision) return;
+  const latest = latestPosition(history);
+  if (latest === null) return;
+  await jumpTo(latest);
+}
+
+/** Render a revision — current or replayed — as the design on screen. */
+function showRevision(next: Revision): void {
+  shown = next;
+  setPreview(succeeded(preview, {
+    revision: next.revision,
+    glbUrl: next.glb_url,
+    envelopeMm: next.envelope_mm,
+    // The geometry-tier violations travel with the revision being shown, so a
+    // replayed position highlights its own thin walls, not the latest one's.
+    violations: next.violations,
+  }));
+  renderParameters();
+  renderDetails(next);
+  renderViolations(next);
+}
+
+function reportFailure(error: unknown, attemptedRevision: number | null): void {
+  const failure = error instanceof ApiFailure
+    ? error.failure
+    : { kind: "network", message: (error as Error).message };
+  setPreview(failed(preview, failure, attemptedRevision));
+  parameterErrorEl.hidden = false;
+  parameterErrorEl.textContent = failure.message;
+  renderParameters();
+}
+
+async function performUndo(): Promise<void> {
+  if (!revision) return;
+  inFlight += 1;
+  setPreview(startLoading(preview, revision.revision + 1));
+  try {
+    const next = await undoRecord(revision.record_id);
+    revision = next;
+    showRevision(next);
+    await refreshHistory(next.record_id);
+  } catch (error) {
+    reportFailure(error, revision.revision + 1);
+  } finally {
+    inFlight -= 1;
+  }
+}
+
+async function performRedo(): Promise<void> {
+  if (!revision) return;
+  inFlight += 1;
+  setPreview(startLoading(preview, revision.revision + 1));
+  try {
+    const next = await redoRecord(revision.record_id);
+    revision = next;
+    showRevision(next);
+    await refreshHistory(next.record_id);
+  } catch (error) {
+    reportFailure(error, revision.revision + 1);
+  } finally {
+    inFlight -= 1;
+  }
+}
+
+async function markMilestone(): Promise<void> {
+  if (!revision) return;
+  const label = window.prompt("给这个方案起个名字(在历史里用来定位):");
+  if (label === null) return;
+  const trimmed = label.trim();
+  if (!trimmed) {
+    parameterErrorEl.hidden = false;
+    parameterErrorEl.textContent = "方案分界需要一个名字,否则历史里无法定位到它。";
+    return;
+  }
+
+  inFlight += 1;
+  try {
+    const next = await addMilestone(revision.record_id, trimmed);
+    revision = next;
+    showRevision(next);
+    await refreshHistory(next.record_id);
+  } catch (error) {
+    reportFailure(error, revision.revision + 1);
+  } finally {
+    inFlight -= 1;
+  }
 }
 
 async function openTemplate(chosen: Template): Promise<void> {
@@ -541,38 +750,38 @@ async function openTemplate(chosen: Template): Promise<void> {
   measurementsEl.innerHTML = "";
   violationsEl.innerHTML = "";
   changesEl.innerHTML = "";
+  logHintEl.textContent = "";
   revision = null;
+  shown = null;
   rfq = null;
+  history = emptyHistory();
+  renderHistory();
   setPreview(startLoading(preview, 1));
 
   try {
-    // Create through the container route: the RFQ is the document the user is
-    // making, and its design comes out of the same call.
-    const created = await createRfq(chosen.id, { name: "" });
-    const r = await fetchRfq(created.rfq_id);
-    rfq = fromServer(r);
-    revision = await fetchRevision(r.design.read_url);
+    // Create through the design route: it makes the RFQ and its one design in
+    // the same directory (ADR-0024), and unlike `POST /api/rfqs` it does not
+    // require a customer name before the user has typed one — the RFQ panel
+    // fills that in afterwards.
+    const created = await createRecord(chosen.id);
+    const r = await fetchRfq(created.record_id);
+    rfq = rfqFromServer(r);
+    revision = created;
     renderRfq();
-    setPreview(succeeded(preview, {
-      revision: revision.revision,
-      glbUrl: revision.glb_url,
-      envelopeMm: revision.envelope_mm,
-      violations: revision.violations,
-    }));
-    renderParameters();
-    renderDetails(revision);
-    renderViolations(revision);
-    await refreshLog(revision.record_id);
+    showRevision(created);
+    await refreshHistory(created.record_id);
   } catch (error) {
-    const failure = error instanceof ApiFailure
-      ? error.failure
-      : { kind: "network", message: (error as Error).message };
-    setPreview(failed(preview, failure, 1));
+    reportFailure(error, 1);
   }
 }
 
 async function bootstrap(): Promise<void> {
   viewer = createViewer(canvas);
+
+  undoEl.addEventListener("click", () => void performUndo());
+  redoEl.addEventListener("click", () => void performRedo());
+  milestoneEl.addEventListener("click", () => void markMilestone());
+  backToLatestEl.addEventListener("click", () => void backToLatest());
 
   // The two RFQ forms write to the container, never to the change log.
   customerFormEl.addEventListener("submit", (event) => {
@@ -623,5 +832,5 @@ void bootstrap();
 // Keep the compiler honest about the state variable while making it visible in
 // dev tools: the UI never renders from anything but `preview` + `revision`.
 Object.defineProperty(window, "__aidc", {
-  get: () => ({ preview, revision, inFlight }),
+  get: () => ({ preview, revision, shown, history, inFlight }),
 });

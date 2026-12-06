@@ -100,6 +100,7 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 .status { font-size: 12px; color: var(--muted); }
 .status[data-tone="loading"] { color: var(--accent); }
 .status[data-tone="ready"] { color: #6bd48f; }
+.status[data-tone="history"] { color: var(--warn); }
 .status[data-tone="error"] { color: var(--error); }
 
 .canvas-wrap { position: relative; flex: 1; min-height: 380px; border-radius: 9px; overflow: hidden; }
@@ -202,8 +203,30 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 
 .changes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; font-size: 12px; }
 .change { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; }
-.change-head { color: var(--muted); font-size: 11px; }
+.change.selected { border-color: var(--accent, #4c8dff); background: rgba(76, 141, 255, 0.08); }
+.change.milestone { border-left: 3px solid #c9a227; }
+.change-head { display: flex; gap: 8px; align-items: baseline; color: var(--muted); font-size: 11px; }
+.change-position { color: #6f7c8a; font-variant-numeric: tabular-nums; }
+.change-channel { color: var(--text, #dbe3ea); border: 1px solid var(--line); border-radius: 999px; padding: 0 7px; font-size: 10px; }
+.change-channel[data-channel="direct_edit"] { border-color: #3f6f8c; color: #8fc7e8; }
+.change-channel[data-channel="nl"] { border-color: #6a5a8c; color: #c3b0ec; }
+.change-channel[data-channel="undo"],
+.change-channel[data-channel="redo"] { border-color: #7a5c3f; color: #e8c79f; }
+.change-channel[data-channel="milestone"] { border-color: #8c7a3f; color: #e8dc9f; }
+.change-time { margin-left: auto; }
 .change-body { margin: 4px 0; }
 .change-meta { color: #6f7c8a; font-size: 11px; }
+.change-meta.no-change { color: #5d6874; }
+.change-jump { margin-top: 6px; background: none; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font-size: 11px; padding: 2px 9px; cursor: pointer; }
+.change-jump:hover:not(:disabled) { border-color: var(--accent, #4c8dff); color: var(--text, #dbe3ea); }
+.change-jump:disabled { opacity: 0.55; cursor: default; }
+
+.log-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.log-head h2 { margin: 0; }
+.log-actions { margin-left: auto; display: flex; gap: 6px; }
+.action { background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; color: var(--ink); font-size: 11px; padding: 4px 10px; cursor: pointer; }
+.action:hover:not(:disabled) { border-color: var(--accent); }
+.action:disabled { opacity: 0.45; cursor: not-allowed; }
+.hint[data-tone="history"] { color: var(--warn); }
 
 .error { color: var(--error); font-size: 12px; margin: 10px 0 0; line-height: 1.5; }

@@ -63,6 +63,9 @@ export type Bom = {
 export type Revision = {
   record_id: string;
   revision: number;
+  /** True when this revision is the last line in the record. */
+  is_latest: boolean;
+  latest_revision: number;
   template: { id: string; version: string };
   parameters: Record<string, string>;
   glb_url: string;
@@ -73,6 +76,35 @@ export type Revision = {
   violations: Violation[];
   dfm: DfmReport;
   engine_version: string;
+  /** Present only on a milestone's response. */
+  milestone?: { label: string };
+};
+
+export type HistoryEntry = {
+  sequence: number;
+  recorded_at: string;
+  kind: "change" | "milestone";
+  kind_hint: "change" | "milestone" | "revert";
+  source_channel: string;
+  channel_label: string;
+  template: { id: string; version: string };
+  engine_version: string;
+  changed: Record<string, string>;
+  parameters: Record<string, string>;
+  quality: Record<string, unknown>;
+  reverts_sequence: number | null;
+  milestone_label: string | null;
+  mass_before_g: number | null;
+  mass_after_g: number | null;
+  mass_delta_g: number | null;
+};
+
+export type History = {
+  record_id: string;
+  latest_revision: number;
+  can_undo: boolean;
+  can_redo: boolean;
+  entries: HistoryEntry[];
 };
 
 export type ChangeLine = {
@@ -196,4 +228,34 @@ export async function fetchChanges(recordId: string): Promise<ChangeLine[]> {
     await fetch(`/api/records/${recordId}/changes`),
   );
   return body.changes;
+}
+
+export async function fetchHistory(recordId: string): Promise<History> {
+  return readJson<History>(await fetch(`/api/records/${recordId}/history`));
+}
+
+export async function replayTo(recordId: string, position: number): Promise<Revision> {
+  return readJson<Revision>(await fetch(`/api/records/${recordId}/replay/${position}`));
+}
+
+export async function undo(recordId: string): Promise<Revision> {
+  return readJson<Revision>(
+    await fetch(`/api/records/${recordId}/undo`, { method: "POST" }),
+  );
+}
+
+export async function redo(recordId: string): Promise<Revision> {
+  return readJson<Revision>(
+    await fetch(`/api/records/${recordId}/redo`, { method: "POST" }),
+  );
+}
+
+export async function addMilestone(recordId: string, label: string): Promise<Revision> {
+  return readJson<Revision>(
+    await fetch(`/api/records/${recordId}/milestones`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ label }),
+    }),
+  );
 }

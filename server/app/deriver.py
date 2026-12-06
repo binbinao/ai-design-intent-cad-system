@@ -45,7 +45,7 @@ THICKNESS_MIN_EXPRESSION = f"{dfm.MIN_WALL_MM:g} mm"
 
 _NUMBER = re.compile(r"^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*([a-zA-Z°]*)\s*$")
 
-__all__ = ["Bom", "Derivation", "Material", "derive", "copy_export"]
+__all__ = ["Bom", "Derivation", "Material", "copy_export", "derive", "derive_entry", "derive_parameters"]
 
 
 @dataclass(frozen=True)
@@ -121,13 +121,38 @@ def derive(
     replay_to: int | None = None,
 ) -> Derivation:
     """Derive the design of `rfq` at `replay_to` (default: the last line)."""
-    template = load_template(template_dir)
-    material = rfq.material
+    entry = intent.replay(record_path, replay_to)
+    return derive_entry(
+        entry=entry,
+        template_dir=template_dir,
+        material=rfq.material,
+        out_dir=out_dir,
+        settings=settings,
+        rfq=rfq,
+    )
 
-    if replay_to is not None:
-        entry = intent.replay(record_path, replay_to)
-    else:
-        entry = intent.replay(record_path)
+
+def derive_entry(
+    *,
+    entry: intent.ChangeEntry,
+    template_dir: Path,
+    material: Material,
+    out_dir: Path,
+    settings: Settings,
+    rfq: Rfq | None = None,
+) -> Derivation:
+    """Derive the design one log line describes.
+
+    Split out from `derive` so a caller can build the *prospective* line for a
+    change, derive it, and only append it once the geometry exists.  That is what
+    keeps the record append-only: no line ever needs its quality attributes
+    patched in afterwards, and no line describes a design that was never built.
+
+    `rfq` is the commercial document the design belongs to; it is only needed for
+    the unmet requirements the deliverable must carry (ADR-0021), never for the
+    parameters — those come from the line.
+    """
+    template = load_template(template_dir)
 
     if entry.template_id != template.template_id:
         raise DerivationFailure(
