@@ -13,9 +13,37 @@
  * names are allowed to be lit up, and what each row reads.
  */
 
-import type { Highlight, PreviewState, Violation } from "./previewState";
+import type { Highlight, PreviewState, Violation, ViolationFix } from "./previewState";
 
 export type { Highlight, Violation };
+
+/**
+ * A violation's fix, as the server measured it.
+ *
+ * Every number here came from a `batch {dry_run: true}` rebuild that rolled
+ * itself back, so the cost is a measurement (ADR-0007). `adoptable` is false
+ * when the template's own ranges could not clear the rule: the row then has a
+ * reason and no button.
+ *
+ * The shape is declared in `previewState` — the module that owns every payload
+ * the viewer is allowed to believe — and aliased here under the name this
+ * presentation code reads it by, so there is one definition, not two.
+ */
+export type FixSuggestion = ViolationFix;
+
+/** One fix, split into the two lines a row shows. */
+export type FixView = {
+  violationId: string;
+  /** "壁厚 2.5 mm → 3.5 mm", or "" when nothing is recommended. */
+  changeText: string;
+  /** "重量 62.58 → 89.81 g(增加 27.23 g)", or the volume when density is missing. */
+  costText: string;
+  /** The server's full sentence, kept for the row body. */
+  detail: string;
+  /** Exactly what an adopt request must send; empty when there is nothing. */
+  changes: Record<string, string>;
+  adoptable: boolean;
+};
 
 export type ViolationRow = {
   id: string;
@@ -30,6 +58,8 @@ export type ViolationRow = {
   detail: string;
   highlightMaterial: string | null;
   highlighted: boolean;
+  /** The fix for this row, or null when the server could not compute one. */
+  fix: FixView | null;
 };
 
 const DIGITS: Record<string, number> = { mm: 2, deg: 1 };
@@ -78,8 +108,70 @@ export function violationRows(violations: Violation[]): ViolationRow[] {
       detail: violation.message,
       highlightMaterial: violation.highlight?.material ?? null,
       highlighted: violation.highlight !== null,
+      fix: violation.suggestion ? fixPresentation(violation.suggestion) : null,
     };
   });
+}
+
+/**
+ * One fix as the two lines a row shows.
+ *
+ * The split is a reading decision, not a data one: the change has to be
+ * scannable ("壁厚 2.5 mm → 3.5 mm") and the cost has to sit right beside it,
+ * because the pair is the product value (ADR-0007).  The server's full sentence
+ * is kept as `detail` so the row never paraphrases a measurement.
+ */
+export function fixPresentation(suggestion: FixSuggestion): FixView {
+  const changeText =
+    suggestion.before && suggestion.after
+      ? `${suggestion.label} ${suggestion.before} → ${suggestion.after}`
+      : "";
+
+  let costText: string;
+  if (
+    suggestion.mass_before_g !== null &&
+    suggestion.mass_after_g !== null &&
+    suggestion.mass_delta_g !== null
+  ) {
+    const trend = suggestion.mass_delta_g >= 0 ? "增加" : "减少";
+    costText =
+      `重量 ${suggestion.mass_before_g.toFixed(2)} → ${suggestion.mass_after_g.toFixed(2)} g` +
+      `(${trend} ${Math.abs(suggestion.mass_delta_g).toFixed(2)} g)`;
+  } else if (suggestion.volume_after_mm3 !== null) {
+    // No density means no grams (ADR-0018).  The volume cost is still real.
+    costText =
+      `体积 ${suggestion.volume_before_mm3.toFixed(2)} → ` +
+      `${suggestion.volume_after_mm3.toFixed(2)} mm³;未填材料密度,无法换算重量`;
+  } else {
+    costText = "";
+  }
+
+  return {
+    violationId: suggestion.violation_id,
+    changeText,
+    costText,
+    detail: suggestion.message,
+    changes: suggestion.changes,
+    adoptable: suggestion.adoptable && Object.keys(suggestion.changes).length > 0,
+  };
+}
+
+/**
+ * One sentence about the fixes as a group, or null when there are none.
+ *
+ * "3 条里有 2 条能一键改" is the thing a semi-professional needs before reading
+ * row by row: it says the advice is actionable, and it says so without calling
+ * anything a failure.
+ */
+export function fixSummary(suggestions: FixSuggestion[]): string | null {
+  if (suggestions.length === 0) return null;
+  const adoptable = suggestions.filter(
+    (suggestion) => suggestion.adoptable && Object.keys(suggestion.changes).length > 0,
+  ).length;
+  if (adoptable === suggestions.length) {
+    return `${suggestions.length} 条低于建议值的项都有可直接采纳的改法。`;
+  }
+  return `${suggestions.length} 条低于建议值的项里,${adoptable} 条有可直接采纳的改法,其余需要在模板外权衡。`;
 }
 
 /** The violation the user last picked, or null when nothing is picked. */

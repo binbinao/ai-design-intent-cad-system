@@ -40,7 +40,7 @@ millimetres of wall, not a 2 mm sphere.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 #: Wall thickness below this is flagged as "below the suggested value".
@@ -62,6 +62,68 @@ HIGHLIGHT_PREFIX = "dfm-"
 
 
 @dataclass(frozen=True)
+class FixSuggestion:
+    """The fix for one violation: which knob, to what value, costing how much.
+
+    ADR-0007's whole claim is that "把壁厚从 1.2 改到 1.5,重量增加 12g" is
+    product value — so every number here is *measured*, not estimated.  The
+    volumes come from `batch {dry_run: true, report: true}`, which rebuilds the
+    part for real and then restores its checkpoint; the masses are those volumes
+    times the RFQ's density (`app.mass`), the same arithmetic the BOM uses.
+
+    `changes` is exactly what an adoption would write to the intent record, so
+    "adopt" is not a second, differently-computed edit: it is this dict.
+
+    A violation the template cannot fix still gets a suggestion, with `changes`
+    empty and `after` None.  The row then explains why instead of inventing a
+    value — the same rule ADR-0014 applies to a result that does not exist.
+    """
+
+    violation_id: str
+    parameter: str
+    label: str
+    before: str | None
+    after: str | None
+    changes: dict[str, str]
+    volume_before_mm3: float
+    volume_after_mm3: float | None = None
+    mass_before_g: float | None = None
+    mass_after_g: float | None = None
+    mass_delta_g: float | None = None
+    message: str = ""
+
+    @property
+    def adoptable(self) -> bool:
+        """Whether clicking "adopt" would change the design."""
+        return bool(self.changes)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "violation_id": self.violation_id,
+            "parameter": self.parameter,
+            "label": self.label,
+            "before": self.before,
+            "after": self.after,
+            "changes": dict(self.changes),
+            "adoptable": self.adoptable,
+            "volume_before_mm3": round(self.volume_before_mm3, 2),
+            "volume_after_mm3": (
+                None if self.volume_after_mm3 is None else round(self.volume_after_mm3, 2)
+            ),
+            "mass_before_g": (
+                None if self.mass_before_g is None else round(self.mass_before_g, 2)
+            ),
+            "mass_after_g": (
+                None if self.mass_after_g is None else round(self.mass_after_g, 2)
+            ),
+            "mass_delta_g": (
+                None if self.mass_delta_g is None else round(self.mass_delta_g, 2)
+            ),
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True)
 class Violation:
     """One DFM violation, in the shape the record and the UI both want.
 
@@ -72,6 +134,11 @@ class Violation:
     that face and the material name to look for in the GLB.  Record-tier
     violations (draft, judged from a parameter) have nothing to point at and
     carry `None`, which the UI reads as "no patch for this row".
+
+    `suggestion` is the fix.  It is never absent: a violation the template cannot
+    satisfy still carries one with no recommended change and a sentence saying
+    what was searched, because an empty row would read as a bug rather than as
+    an answer.
     """
 
     rule: str
@@ -82,6 +149,7 @@ class Violation:
     message: str
     id: str = ""
     highlight: dict[str, Any] | None = None
+    suggestion: "FixSuggestion | None" = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -93,7 +161,72 @@ class Violation:
             "location": self.location,
             "message": self.message,
             "highlight": self.highlight,
+            "suggestion": None if self.suggestion is None else self.suggestion.as_dict(),
         }
+
+
+def replace_suggestion(violation: Violation, suggestion: "FixSuggestion") -> Violation:
+    """The same violation, now carrying its fix.
+
+    A dataclass `replace` would do, but the rule that a suggestion's
+    `violation_id` must match the violation it belongs to is worth stating once:
+    a mismatched pair would let an "adopt" button apply one row's fix to another
+    row's problem.
+    """
+    if suggestion.violation_id != violation.id:
+        raise ValueError(
+            f"修正建议属于 {suggestion.violation_id!r},不能挂到 {violation.id!r} 上"
+        )
+    return replace(violation, suggestion=suggestion)
+
+
+def fix_message(
+    *,
+    label: str,
+    before: str,
+    after: str,
+    mass_before_g: float | None,
+    mass_after_g: float | None,
+    mass_delta_g: float | None,
+    volume_before_mm3: float,
+    volume_after_mm3: float,
+) -> str:
+    """The sentence the user reads.  Assembled here, from measured numbers only.
+
+    ADR-0019: this is a format string, not prose a model wrote.  Every slot is a
+    value the engine measured or the template declared, which is why the wording
+    can be reviewed, tested and changed in one place.
+    """
+    head = f"把{label}从 {before} 改到 {after}"
+    if mass_before_g is not None and mass_after_g is not None and mass_delta_g is not None:
+        trend = "增加" if mass_delta_g >= 0 else "减少"
+        return (
+            f"{head},重量 {mass_before_g:.2f} → {mass_after_g:.2f} g"
+            f"({trend} {abs(mass_delta_g):.2f} g)。"
+        )
+    # No density means no grams (ADR-0018).  The volume cost is still real, so
+    # report that and say plainly why the weight is missing.
+    return (
+        f"{head},体积 {volume_before_mm3:.2f} → {volume_after_mm3:.2f} mm³。"
+        "未填材料密度,无法换算重量。"
+    )
+
+
+def unfixable_message(
+    *, label: str, template_id: str, threshold: float, unit: str
+) -> str:
+    """What to say when no single-parameter change clears the rule.
+
+    Deliberately not silent and deliberately not a guess: the user is told what
+    was tried (every adjustable parameter, one at a time) and what the boundary
+    is, so they can decide between accepting the wall and changing part family.
+    """
+    subject = label or "这一项"
+    return (
+        f"在模板 {template_id} 的可调范围里逐个试过单个参数,没有一处改动能让"
+        f"{subject}达到建议值 {threshold:g} {unit};"
+        "建议改用其他部件族,或接受当前取值并在设计说明里写明。"
+    )
 
 
 def check_draft(draft_angle_deg: float, minimum_deg: float) -> list[Violation]:

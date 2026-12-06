@@ -44,6 +44,32 @@ export type Violation = {
   message: string;
   /** Null for a record-tier violation, which has no face to point at. */
   highlight: Highlight | null;
+  /**
+   * The fix for this row, with its cost measured by a dry run.
+   *
+   * Structured as a loose record here rather than by importing
+   * `FixSuggestion`: `dfmPresentation` imports its types *from* this module, so
+   * naming that type here would make the two import each other. The shape is
+   * the server's (`FixSuggestion` in `dfmPresentation.ts`).
+   */
+  suggestion?: ViolationFix | null;
+};
+
+/** The fix payload as it arrives from the server, structurally. */
+export type ViolationFix = {
+  violation_id: string;
+  parameter: string;
+  label: string;
+  before: string | null;
+  after: string | null;
+  changes: Record<string, string>;
+  adoptable: boolean;
+  volume_before_mm3: number;
+  volume_after_mm3: number | null;
+  mass_before_g: number | null;
+  mass_after_g: number | null;
+  mass_delta_g: number | null;
+  message: string;
 };
 
 export type PreviewState =
