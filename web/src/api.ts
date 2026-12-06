@@ -8,16 +8,37 @@
 
 import type { ChangeLinePayload } from "./changeLog";
 import type { Applied, Template } from "./parameterPanel";
-import type { Failure } from "./previewState";
+import type { Failure, Violation } from "./previewState";
 import type { RfqRaw } from "./rfqView";
 
-export type Violation = {
-  rule: string;
-  actual: number;
-  threshold: number;
-  unit: string;
-  location: string;
-  message: string;
+/**
+ * The one violation shape in the app, re-exported from `previewState`.
+ *
+ * A second structural copy would be a place for the list and the model to
+ * disagree about which material a row means, so the DFM payload below is typed
+ * by the same shape the viewer highlights.
+ */
+export type { Violation };
+
+export type ThicknessBody = {
+  body: string;
+  below_min: number;
+  measured: number;
+  unmeasured: number;
+  thinnest: { face: number | null; point: number[]; thickness: number };
+  thickest: { face: number | null; point: number[]; thickness: number };
+};
+
+/**
+ * What the geometry-tier check measured, so the UI can explain its own copy.
+ *
+ * `highlighted` is the server's own record of which patches it painted into the
+ * GLB; the material name here is the string the viewer looks for.
+ */
+export type DfmReport = {
+  thickness?: { bodies: ThicknessBody[] };
+  thresholds?: { min_wall_mm: number; min_draft_deg: number };
+  highlighted?: { violation: string; body: string; face: number; point: number[]; material: string }[];
 };
 
 export type Bom = {
@@ -36,6 +57,7 @@ export type Revision = Applied & {
   volume_mm3: number;
   bom: Bom;
   violations: Violation[];
+  dfm: DfmReport;
   engine_version: string;
 };
 

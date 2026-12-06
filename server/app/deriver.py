@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import re
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -204,36 +204,34 @@ def derive_parameters(
             )
 
         measured = engine.call_tool("measure", {"summary": True})
+
+        # -- geometry tier, after the body exists (ADR-0011) -----------------
         thickness = engine.call_command(
             "inspect.thickness", {"min": THICKNESS_MIN_EXPRESSION}
         )
 
-        for path, fmt in ((glb_path, "glb"), (step_path, "step")):
-            try:
-                engine.call_command(
-                    "file.export", {"path": str(path), "format": fmt}
-                )
-            except DerivationFailure as failure:
-                raise DerivationFailure(
-                    kind=ErrorKind.EXPORT_FAILED,
-                    message=f"导出 {fmt.upper()} 失败:{failure.message}",
-                    detail=failure.detail,
-                ) from failure
-            if not path.is_file() or path.stat().st_size == 0:
-                raise DerivationFailure(
-                    kind=ErrorKind.EXPORT_FAILED,
-                    message=f"引擎声称导出了 {fmt.upper()},但文件不存在或为空:{path}",
-                )
+        violations = dfm.check_draft(_degrees(engine_parameters["draft_angle"]))
+        if isinstance(thickness, dict):
+            violations += dfm.check_wall_thickness(thickness)
+
+        # The 3D half of "where is it": paint each wall violation's face, so the
+        # browser can point at the same patch the list row names.  The preview
+        # GLB is exported with the paint on.
+        violations, painted = _paint_highlights(engine, violations)
+        _export(engine, glb_path, "glb")
+
+        # STEP is the production output and must not carry the preview's
+        # decoration: painting a face changes the exported file's bytes even
+        # though the geometry is untouched.  Un-painting (measured on 0.56.0)
+        # returns the export to exactly the clean design's bytes.
+        _unpaint(engine, painted)
+        _export(engine, step_path, "step")
 
     envelope = _envelope_from(inserted, measured)
     volume = float(inserted.get("volume_mm3") or 0.0)
     mass_g = None
     if material.density_g_cm3 is not None:
         mass_g = volume * float(material.density_g_cm3) / 1000.0
-
-    violations = dfm.check_draft(_degrees(engine_parameters["draft_angle"]))
-    if isinstance(thickness, dict):
-        violations += dfm.check_wall_thickness(thickness)
 
     return Derivation(
         glb_path=glb_path,
@@ -260,8 +258,109 @@ def derive_parameters(
             "bodies": inserted.get("bodies") or [],
             "faces": inserted.get("faces"),
             "thickness": thickness,
+            "dfm": {
+                # What the geometry tier actually measured, kept next to the
+                # violations it produced so a reviewer can see the counts the
+                # "198/396 points are thin" sentence came from.
+                "thickness": thickness,
+                "thresholds": {
+                    "min_wall_mm": dfm.MIN_WALL_MM,
+                    "min_draft_deg": dfm.MIN_DRAFT_DEG,
+                },
+                "highlighted": painted,
+            },
         },
     )
+
+
+def _export(engine: EngineSession, path: Path, fmt: str) -> None:
+    try:
+        engine.call_command("file.export", {"path": str(path), "format": fmt})
+    except DerivationFailure as failure:
+        raise DerivationFailure(
+            kind=ErrorKind.EXPORT_FAILED,
+            message=f"导出 {fmt.upper()} 失败:{failure.message}",
+            detail=failure.detail,
+        ) from failure
+    if not path.is_file() or path.stat().st_size == 0:
+        raise DerivationFailure(
+            kind=ErrorKind.EXPORT_FAILED,
+            message=f"引擎声称导出了 {fmt.upper()},但文件不存在或为空:{path}",
+        )
+
+
+def _paint_highlights(
+    engine: EngineSession, violations: list[dfm.Violation]
+) -> tuple[list[dfm.Violation], list[dict[str, Any]]]:
+    """Paint each violation's face, returning the violations and what was painted.
+
+    A violation's `highlight` carries the face the engine measured, but the
+    engine's paint command takes a *point* on a face, so the point comes from
+    `body_topology`'s canonical pick point rather than from the display-mesh
+    point that `inspect.thickness` reports.  Using the measured point works for
+    planes but rounds off on cylinders, where the face is a whole surface.
+
+    Painting is a view concern and never touches geometry: volume, mass and the
+    envelope are all measured before this runs, and the assertion that they do
+    not move is in `test_dfm_wall_thickness.py`.
+
+    A violation whose face this build does not expose keeps its numbers but
+    loses its `highlight`, because a wrong patch is worse than no patch — the
+    same reasoning ADR-0014 applies to pretending a result exists.
+    """
+    updated: list[dfm.Violation] = []
+    painted: list[dict[str, Any]] = []
+    for violation in violations:
+        highlight = violation.highlight
+        if not highlight:
+            updated.append(violation)
+            continue
+        topology = engine.call_tool("body_topology", {"body": highlight["body"]})
+        faces = topology.get("faces") if isinstance(topology, dict) else None
+        face = next(
+            (item for item in (faces or []) if item.get("index") == highlight["face"]),
+            None,
+        )
+        if face is None or not face.get("point"):
+            updated.append(replace(violation, highlight=None))
+            continue
+        engine.call_command(
+            "appearance.assign",
+            {
+                "faces": [face["point"]],
+                "color": dfm.HIGHLIGHT_COLOR,
+                "name": highlight["material"],
+            },
+        )
+        painted.append(
+            {
+                "violation": violation.id,
+                "body": highlight["body"],
+                "face": highlight["face"],
+                "point": face["point"],
+                "material": highlight["material"],
+            }
+        )
+        updated.append(
+            replace(violation, highlight={**highlight, "point": list(face["point"])})
+        )
+    return updated, painted
+
+
+def _unpaint(engine: EngineSession, painted: list[dict[str, Any]]) -> None:
+    """Remove the preview's face paint before a production export.
+
+    Best effort on purpose: the GLB is already written, so a failure here would
+    only leave colour on a STEP file, and refusing the whole derivation over a
+    cosmetic leftover would be worse for the user than a coloured STEP.
+    """
+    for patch in painted:
+        try:
+            engine.call_command(
+                "appearance.assign", {"faces": [patch["point"]], "color": None}
+            )
+        except DerivationFailure:
+            return
 
 
 def _engine_parameters(template: Template, recorded: dict[str, str]) -> dict[str, Any]:

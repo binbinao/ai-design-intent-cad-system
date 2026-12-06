@@ -30,6 +30,13 @@ import {
 } from "./api";
 import { changeLines, emptyLog, received, type LogState } from "./changeLog";
 import {
+  activeHighlightMaterials,
+  geometryCheck,
+  selectViolation,
+  violationRows,
+  type ViolationRow,
+} from "./dfmPresentation";
+import {
   acknowledgeConflict,
   applied,
   beginEdit,
@@ -126,7 +133,8 @@ root.innerHTML = `
 
     <section class="panel dfm" aria-label="DFM 检查">
       <h2>DFM 检查</h2>
-      <p id="dfm-summary" class="hint"></p>
+      <p id="dfm-summary" class="hint" aria-live="polite"></p>
+      <p id="dfm-check" class="check-status"></p>
       <ul id="violations" class="violations"></ul>
     </section>
 
@@ -146,6 +154,8 @@ const previewStatusEl = must<HTMLSpanElement>("#preview-status");
 const overlayEl = must<HTMLDivElement>("#preview-overlay");
 const measurementsEl = must<HTMLDListElement>("#measurements");
 const violationsEl = must<HTMLUListElement>("#violations");
+const dfmSummaryEl = must<HTMLParagraphElement>("#dfm-summary");
+const dfmCheckEl = must<HTMLParagraphElement>("#dfm-check");
 const changesEl = must<HTMLOListElement>("#changes");
 const canvas = must<HTMLCanvasElement>("#canvas");
 const rfqDesignEl = must<HTMLParagraphElement>("#rfq-design");
@@ -162,6 +172,8 @@ let preview: PreviewState = empty();
 let log: LogState = emptyLog();
 let latest: Revision | null = null;
 let rfq: RfqReadModel | null = null;
+/** Which violation row the user picked; drives the patch lit up in the model. */
+let selectedViolation: string | null = null;
 /**
  * The tail of the request queue.
  *
@@ -190,6 +202,9 @@ function renderAll(): void {
 
 function setPreview(next: PreviewState): void {
   preview = next;
+  // A new model is a new set of patches, so a pick from the previous model no
+  // longer names anything.
+  if (next.status !== "ready") selectedViolation = null;
   renderPreview();
 }
 
@@ -245,7 +260,10 @@ function renderPreview(): void {
     previewStatusEl.dataset.tone = "loading";
     overlayEl.hidden = false;
     overlayEl.className = "overlay";
-    overlayEl.textContent = "正在重新推导几何…";
+    // The wall-thickness check is geometry-tier (ADR-0011): it runs after the
+    // rebuild, so its delay *is* the derivation's delay. Saying which check is
+    // running is the difference between "slow" and "slow, and here is why".
+    overlayEl.textContent = `${geometryCheck(preview).label}…`;
   } else if (preview.status === "failed") {
     previewStatusEl.textContent = "推导失败";
     previewStatusEl.dataset.tone = "error";
@@ -270,14 +288,34 @@ function renderPreview(): void {
     overlayEl.hidden = true;
   }
 
+  renderCheckStatus();
+
   if (!viewer) return;
   if (url) {
-    void viewer.show(url).catch((error: unknown) => {
-      setPreview(failed(preview, { kind: "render", message: (error as Error).message }));
+    // Show, then apply the current pick: the highlight lives in the GLB's
+    // material names, so it can only be applied once the mesh is loaded.
+    void viewer.show(url).then(applyHighlight).catch((error: unknown) => {
+      const failure = error instanceof ApiFailure
+        ? error.failure
+        : { kind: "preview_load", message: "预览加载失败" };
+      setPreview(failed(preview, failure, preview.status === "ready" ? preview.revision : null));
     });
   } else {
     viewer.clear();
   }
+}
+
+/**
+ * The geometry-tier check's own line, separate from the preview's status.
+ *
+ * A violation list with no verdict next to it invites the reading "nothing was
+ * found" while the check is still running; this keeps the three states — not
+ * run, running, done — visibly distinct.
+ */
+function renderCheckStatus(): void {
+  const status = geometryCheck(preview);
+  dfmCheckEl.textContent = status.label;
+  dfmCheckEl.dataset.phase = status.phase;
 }
 
 function renderParameters(): void {
@@ -498,12 +536,12 @@ function renderDetails(current: Revision): void {
 
 function renderViolations(current: Revision): void {
   violationsEl.innerHTML = "";
-  const summary = must<HTMLParagraphElement>("#dfm-summary");
+  selectedViolation = null;
 
   if (current.violations.length === 0) {
     // Wording is deliberate (ADR-0021): these are design boundaries being
     // respected, not a passing grade.
-    summary.textContent = "没有参数低于建议值。";
+    dfmSummaryEl.textContent = "没有参数低于建议值。";
     const emptyItem = document.createElement("li");
     emptyItem.className = "violation none";
     emptyItem.textContent = "壁厚与拔模角都在建议范围内。";
@@ -511,21 +549,80 @@ function renderViolations(current: Revision): void {
     return;
   }
 
-  summary.textContent =
+  dfmSummaryEl.textContent =
     `本设计有 ${current.violations.length} 处参数低于建议值,位置与改法见下。`;
 
-  for (const violation of current.violations) {
-    const item = document.createElement("li");
-    item.className = "violation";
-    const head = document.createElement("strong");
-    head.textContent =
-      `${violation.rule}:实际 ${violation.actual} ${violation.unit},建议 ≥ ${violation.threshold} ${violation.unit}`;
-    const body = document.createElement("span");
-    body.textContent = violation.message;
-    const where = document.createElement("code");
-    where.textContent = violation.location;
-    item.append(head, body, where);
-    violationsEl.append(item);
+  // `violationRows` shadows nothing here, but naming the result `rows` would
+  // collide with the panel's own row builder, so the two stay distinct.
+  for (const row of violationRows(current.violations)) {
+    violationsEl.append(violationItem(row));
+  }
+}
+
+/**
+ * One list row, selectable when — and only when — the model has a patch for it.
+ *
+ * A row with no patch (the draft rule judges a parameter) is still rendered, but
+ * not made clickable: a button that highlights nothing teaches the user that
+ * clicking is pointless.
+ */
+function violationItem(row: ViolationRow): HTMLLIElement {
+  const item = document.createElement("li");
+  item.className = "violation";
+  item.dataset.violationId = row.id;
+
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "violation-head";
+  head.textContent = row.summary;
+
+  const detail = document.createElement("span");
+  detail.className = "violation-detail";
+  detail.textContent = row.detail;
+
+  const where = document.createElement("code");
+  where.textContent = row.location;
+
+  item.append(head, detail, where);
+
+  if (row.highlighted) {
+    head.classList.add("locationable");
+    head.title = "在模型上指出位置";
+    head.addEventListener("click", () => pickViolation(row.id));
+  } else {
+    head.disabled = true;
+    item.dataset.highlight = "none";
+  }
+
+  return item;
+}
+
+/**
+ * Pick a row: the list marks itself and the viewer lights the matching patch.
+ *
+ * Both directions use the same id and material name, so there is no mapping
+ * table to drift — the string in the GLB is the string on the row.
+ */
+function pickViolation(id: string): void {
+  selectedViolation = selectViolation(selectedViolation, id);
+  applyHighlight();
+  markSelectedRow();
+}
+
+function applyHighlight(): void {
+  if (!viewer) return;
+  const violations = preview.status === "ready" ? preview.violations : [];
+  viewer.highlight(activeHighlightMaterials(violations, selectedViolation));
+}
+
+function markSelectedRow(): void {
+  for (const item of violationsEl.querySelectorAll<HTMLLIElement>("li.violation")) {
+    const picked = item.dataset.violationId === selectedViolation;
+    item.classList.toggle("selected", picked);
+    const head = item.querySelector<HTMLButtonElement>("button.violation-head");
+    if (head && item.dataset.highlight !== "none") {
+      head.setAttribute("aria-pressed", String(picked));
+    }
   }
 }
 
@@ -568,6 +665,9 @@ async function sendEdit(name: string, value: string): Promise<void> {
         revision: updated.revision,
         glbUrl: updated.glb_url,
         envelopeMm: updated.envelope_mm,
+        // The verdict arrived with this geometry, so the list and the model
+        // are about the same revision — never the previous one's patches.
+        violations: updated.violations,
       }),
     );
     renderDetails(updated);
@@ -648,6 +748,8 @@ async function openTemplate(chosen: Template): Promise<void> {
     // making, and its design comes out of the same call. Left unnamed on
     // purpose — the user has not told us who the customer is yet, and the
     // panel says so rather than blocking the design behind a required field.
+    // (#6 fix: sending `customer: {name: ""}` is refused and fails the whole
+    // creation, so the field is omitted entirely.)
     const created = await createRfq(chosen.id);
     const document = await fetchRfq(created.rfq_id);
     rfq = fromServer(document);
@@ -655,11 +757,14 @@ async function openTemplate(chosen: Template): Promise<void> {
     latest = revision;
     panel = opened(panel, chosen, revision);
     log = received(log, await fetchChanges(revision.record_id));
+    // The violations travel with the revision that produced them: the wall
+    // check is geometry-tier (ADR-0011), so there is no verdict before this.
     setPreview(
       succeeded(preview, {
         revision: revision.revision,
         glbUrl: revision.glb_url,
         envelopeMm: revision.envelope_mm,
+        violations: revision.violations,
       }),
     );
     renderDetails(revision);
@@ -732,6 +837,8 @@ async function bootstrap(): Promise<void> {
 void bootstrap();
 
 // Dev-tools view of the page's state: the DOM is a pure function of these.
+// `selectedViolation` rides along so the list→model link can be inspected
+// without guessing which row is lit.
 Object.defineProperty(window, "__aidc", {
-  get: () => ({ panel, preview, log, latest, rfq }),
+  get: () => ({ panel, preview, log, latest, rfq, selectedViolation }),
 });

@@ -206,6 +206,13 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 }
 #canvas { width: 100%; height: 100%; display: block; }
 
+/* `[hidden]` must win: a class-level `display` would otherwise keep the loading
+   overlay painted over the model forever, which is exactly the "old geometry
+   looks like new geometry" confusion this UI exists to prevent. The panel
+   rewrite dropped this rule while keeping `.overlay { display: flex }`, so it is
+   restored here — without it the overlay never hides again. */
+[hidden] { display: none !important; }
+
 .overlay {
   position: absolute;
   inset: 0;
@@ -222,7 +229,19 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   line-height: 1.6;
 }
 .overlay.error { color: var(--error); }
+.overlay.error strong { color: var(--error); font-size: 14px; }
 .overlay.error span { color: var(--muted); font-size: 12px; }
+/* The loading overlay names the check that is running (#10) *and* has to read
+   as "working", not as a stuck frame; the error overlay has nothing to spin. */
+.overlay:not(.error)::before {
+  content: "";
+  width: 22px;
+  height: 22px;
+  border: 2px solid #3a4653;
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
 
 .measurements {
   display: grid;
@@ -257,6 +276,7 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   gap: 3px;
 }
 .violation.none { border-left-color: var(--line); color: var(--muted); }
+.violation strong { font-size: 12px; color: var(--warn); }
 .violation code { color: var(--muted); font-size: 11px; }
 
 /* -- log ---------------------------------------------------------------- */
@@ -290,6 +310,46 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 .change-body { margin-top: 5px; }
 .change-body .name { color: var(--muted); }
 .change-meta { margin-top: 5px; color: #6f7c8a; font-size: 11px; }
+
+/* -- DFM violations ---------------------------------------------------- */
+
+/* The row head is a button so a locationable violation is reachable by keyboard. */
+.violation-head {
+  all: unset;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--warn);
+  border-radius: 4px;
+}
+.violation-head.locationable { cursor: pointer; }
+.violation-head.locationable:hover { text-decoration: underline; }
+.violation-head:focus-visible { outline: 2px solid #6ea8fe; outline-offset: 2px; }
+.violation-head[disabled] { cursor: default; }
+.violation.selected { border-left-color: var(--warn); background: #2a1f1f; }
+.violation.selected .violation-head::after { content: " · 已在模型上标出"; font-weight: 400; color: var(--muted); }
+.violation-detail { font-size: 12px; line-height: 1.55; }
+
+/* The spinner is shared by the preview overlay and the check-status line; the
+   panel rewrite dropped the keyframes while the DFM ticket kept using them, so
+   it lives here next to its last consumer rather than being lost in the merge. */
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* The geometry-tier check's own state, separate from the preview's. */
+.check-status { margin: 0 0 10px; font-size: 12px; color: var(--muted); }
+.check-status[data-phase="running"] { color: #d7b06a; }
+.check-status[data-phase="running"]::before {
+  content: "";
+  display: inline-block;
+  width: 9px; height: 9px;
+  margin-right: 8px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  vertical-align: -1px;
+  animation: spin 0.8s linear infinite;
+}
+.check-status[data-phase="done"] { color: #7dc08a; }
+.check-status[data-phase="failed"] { color: var(--error); }
 
 /* -- conflict notice --------------------------------------------------- */
 

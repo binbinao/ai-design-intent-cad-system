@@ -14,6 +14,15 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
 export type Viewer = {
   show(glbUrl: string): Promise<void>;
+  /**
+   * Light up the named patches and dim everything else.
+   *
+   * Highlights are found by material name: the deriver paints each violation's
+   * face with its own material, so the GLB itself carries the answer to "which
+   * triangle is the thin wall" — the viewer reads that, it never computes a
+   * thickness.
+   */
+  highlight(materials: string[]): void;
   clear(): void;
   dispose(): void;
 };
@@ -46,6 +55,14 @@ export function createViewer(canvas: HTMLCanvasElement): Viewer {
   const loader = new GLTFLoader();
   let current: THREE.Object3D | null = null;
   let disposed = false;
+  /**
+   * The materials the GLB arrived with, so a highlight can be undone exactly.
+   *
+   * Cloning the original material per mesh is what makes the dimming reversible:
+   * turning a highlight off restores the file's own material rather than trying
+   * to reconstruct its colour.
+   */
+  const original = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>();
 
   function resize(): void {
     const width = canvas.clientWidth || 1;
@@ -92,6 +109,70 @@ export function createViewer(canvas: HTMLCanvasElement): Viewer {
     });
     scene.remove(current);
     current = null;
+    original.clear();
+  }
+
+  /**
+   * One mesh's material per material name, because glTF puts each material on
+   * its own primitive and three.js turns those into children of one mesh.
+   */
+  function forEachMesh(visit: (mesh: THREE.Mesh) => void): void {
+    current?.traverse((child) => {
+      const mesh = child as THREE.Mesh;
+      if (mesh.isMesh) visit(mesh);
+    });
+  }
+
+  function rememberOriginals(): void {
+    original.clear();
+    forEachMesh((mesh) => {
+      const source = mesh.material;
+      if (!source) return;
+      original.set(
+        mesh,
+        Array.isArray(source)
+          ? source.map((entry) => entry.clone())
+          : source.clone(),
+      );
+    });
+  }
+
+  function restore(): void {
+    forEachMesh((mesh) => {
+      const saved = original.get(mesh);
+      if (saved) mesh.material = saved;
+    });
+  }
+  /**
+   * Dim what is not highlighted, so the offending patch reads as the subject.
+   *
+   * Material names are compared as a set: the GLB may split a body into several
+   * primitives (one per material), and the highlighted one is whichever carries
+   * the violation's name.
+   */
+  function emphasise(names: Set<string>): void {
+    if (names.size === 0) {
+      restore();
+      return;
+    }
+    forEachMesh((mesh) => {
+      const saved = original.get(mesh);
+      if (!saved) return;
+      const list = Array.isArray(saved) ? saved : [saved];
+      const cloned = list.map((entry) => {
+        const copy = entry.clone();
+        if (!names.has(copy.name)) {
+          const faded = copy as THREE.MeshStandardMaterial;
+          faded.transparent = true;
+          faded.opacity = 0.18;
+          faded.depthWrite = false;
+        }
+        return copy;
+      });
+      const first = cloned[0];
+      if (!first) return;
+      mesh.material = Array.isArray(saved) ? cloned : first;
+    });
   }
 
   function animate(): void {
@@ -108,7 +189,11 @@ export function createViewer(canvas: HTMLCanvasElement): Viewer {
       disposeCurrent();
       current = gltf.scene;
       scene.add(current);
+      rememberOriginals();
       frame(current);
+    },
+    highlight(materials: string[]): void {
+      emphasise(new Set(materials));
     },
     clear(): void {
       disposeCurrent();

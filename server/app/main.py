@@ -530,6 +530,10 @@ def _record_payload(
         "volume_mm3": round(derivation.volume_mm3, 2),
         "bom": derivation.bom.as_dict(),
         "violations": [violation.as_dict() for violation in derivation.violations],
+        # The geometry-tier evidence travels with the violations it produced, so
+        # the UI can explain "198 of 396 points are thin" without a second trip
+        # or a second rebuild.
+        "dfm": derivation.extra.get("dfm", {}),
         "engine_version": derivation.engine_version,
     }
 
