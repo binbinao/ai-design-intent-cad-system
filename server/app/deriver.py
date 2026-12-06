@@ -122,12 +122,32 @@ def derive(
     replay_to: int | None = None,
 ) -> Derivation:
     """Derive the design at `replay_to` (default: the last line)."""
-    template = load_template(template_dir)
+    entry = intent.replay(record_path, replay_to)
+    return derive_entry(
+        entry=entry,
+        template_dir=template_dir,
+        material=material,
+        out_dir=out_dir,
+        settings=settings,
+    )
 
-    if replay_to is not None:
-        entry = intent.replay(record_path, replay_to)
-    else:
-        entry = intent.replay(record_path)
+
+def derive_entry(
+    *,
+    entry: intent.ChangeEntry,
+    template_dir: Path,
+    material: Material,
+    out_dir: Path,
+    settings: Settings,
+) -> Derivation:
+    """Derive the design one log line describes.
+
+    Split out from `derive` so a caller can build the *prospective* line for a
+    change, derive it, and only append it once the geometry exists.  That is what
+    keeps the record append-only: no line ever needs its quality attributes
+    patched in afterwards, and no line describes a design that was never built.
+    """
+    template = load_template(template_dir)
 
     if entry.template_id != template.template_id:
         raise DerivationFailure(

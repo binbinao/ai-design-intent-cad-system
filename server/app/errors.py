@@ -25,6 +25,7 @@ class ErrorKind(StrEnum):
     CORRUPT_RECORD = "corrupt_record"
     TEMPLATE_NOT_FOUND = "template_not_found"
     EXPORT_FAILED = "export_failed"
+    NOTHING_TO_UNDO = "nothing_to_undo"
 
 
 class DerivationFailure(Exception):

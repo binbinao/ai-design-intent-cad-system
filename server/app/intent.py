@@ -7,11 +7,27 @@ module enforces:
 * lines are only ever appended — a mistake is undone by appending the reverse
   change, never by rewriting an earlier line;
 * each line is self-contained enough to replay on its own: it names the template
-  *and its version*, the engine version, and the full parameter set after the
+    *and its version*, the engine version, and the full parameter set after the
   change, so replaying a record after a template upgrade cannot silently produce
   different geometry;
 * field names are spelled out rather than compressed, because human readability
   is the actual payoff of storing the design as a log.
+
+Three kinds of line share the format, and `kind` is what tells them apart:
+
+``change``
+    A parameter change (a template's defaults, a direct edit, an NL mapping, an
+    undo or a redo).  It carries the full parameter set after it.
+``milestone``
+    A方案分界 marker: a name attached to the state the design is in, changing no
+    parameter.  This is how "a design option starts here" stays inside the log
+    instead of becoming a second source of truth.
+
+Undo and redo are *changes* whose ``reverts_sequence`` names the line they
+reverse.  There is no undo stack anywhere: the stack is recovered by replaying
+the log (see `undo_target` / `redo_target`), which is the whole point of
+ADR-0015 — undo is a consequence of the log, not a parallel mechanism that can
+disagree with it.
 """
 
 from __future__ import annotations
@@ -25,7 +41,42 @@ from typing import Any, Iterator
 
 from app.errors import DerivationFailure, ErrorKind
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+# -- source channels (ADR-0008: two editing channels, one record) -----------
+
+SOURCE_TEMPLATE_SELECTED = "template_selected"
+SOURCE_DIRECT_EDIT = "direct_edit"
+SOURCE_NL = "nl"
+SOURCE_UNDO = "undo"
+SOURCE_REDO = "redo"
+SOURCE_MILESTONE = "milestone"
+
+#: The channels a *user action* may claim.  Anything else is a bug in the caller,
+#: not a new kind of edit, so it is refused rather than recorded.
+USER_SOURCES = (SOURCE_DIRECT_EDIT, SOURCE_NL)
+
+#: Human wording for each channel, so the history panel quotes the log rather
+#: than inventing its own vocabulary (ADR-0019: copy is assembled by
+#: deterministic code).
+CHANNEL_LABELS = {
+    SOURCE_TEMPLATE_SELECTED: "模板默认",
+    SOURCE_DIRECT_EDIT: "直接编辑",
+    SOURCE_NL: "NL",
+    SOURCE_UNDO: "撤销",
+    SOURCE_REDO: "重做",
+    SOURCE_MILESTONE: "方案分界",
+}
+
+# -- line kinds -------------------------------------------------------------
+
+KIND_CHANGE = "change"
+KIND_MILESTONE = "milestone"
+
+
+def channel_label(source: str) -> str:
+    """Never fails: an unknown channel is shown verbatim, not hidden."""
+    return CHANNEL_LABELS.get(source, source)
 
 
 @dataclass(frozen=True)
@@ -41,6 +92,36 @@ class ChangeEntry:
     parameters: dict[str, str]
     changed: dict[str, str]
     quality: dict[str, Any]
+    kind: str = KIND_CHANGE
+    #: The line this one reverses (undo → the change, redo → the undo).
+    reverts_sequence: int | None = None
+    #: Only on `kind == "milestone"`: the name the user gave the option.
+    milestone: str | None = None
+
+    @property
+    def is_milestone(self) -> bool:
+        return self.kind == KIND_MILESTONE
+
+    @property
+    def mass_g(self) -> float | None:
+        return self.quality.get("mass_g")
+
+    def as_dict(self) -> dict[str, Any]:
+        """The record's own vocabulary, for the API and the history panel."""
+        return {
+            "sequence": self.sequence,
+            "recorded_at": self.at,
+            "kind": self.kind,
+            "source_channel": self.source,
+            "channel_label": channel_label(self.source),
+            "template": {"id": self.template_id, "version": self.template_version},
+            "engine_version": self.engine_version,
+            "changed": self.changed,
+            "parameters": self.parameters,
+            "quality": self.quality,
+            "reverts_sequence": self.reverts_sequence,
+            "milestone_label": self.milestone,
+        }
 
 
 def _now() -> str:
@@ -54,7 +135,7 @@ def start_record(
     parameters: dict[str, str],
     engine_version: str,
     template_version: str,
-    source: str = "template_selected",
+    source: str = SOURCE_TEMPLATE_SELECTED,
 ) -> ChangeEntry:
     """Write the first line: the template's defaults, as the starting state."""
     return append_change(
@@ -69,6 +150,60 @@ def start_record(
     )
 
 
+def prepare_change(
+    path: Path,
+    *,
+    template_id: str,
+    template_version: str,
+    engine_version: str,
+    parameters: dict[str, str],
+    changed: dict[str, str],
+    source: str,
+    quality: dict[str, Any] | None = None,
+    kind: str = KIND_CHANGE,
+    reverts_sequence: int | None = None,
+    milestone: str | None = None,
+) -> ChangeEntry:
+    """Build the line that *would* be appended, without writing it.
+
+    Separated from `append_entry` so a caller can derive geometry from the
+    prospective state first and only then append — a line in the record must
+    never describe a design that was never built.
+    """
+    return ChangeEntry(
+        sequence=_next_sequence(path),
+        at=_now(),
+        source=source,
+        template_id=template_id,
+        template_version=template_version,
+        engine_version=engine_version,
+        parameters=dict(parameters),
+        changed=dict(changed),
+        quality=dict(quality or {}),
+        kind=kind,
+        reverts_sequence=reverts_sequence,
+        milestone=milestone,
+    )
+
+
+def append_entry(path: Path, entry: ChangeEntry) -> ChangeEntry:
+    """Append one already-built line.
+
+    The write is a single `O_APPEND` write of one newline-terminated line, so a
+    concurrent reader never sees a half line.  Nothing else in the file is
+    touched, which is what makes the prefix-immutability property hold.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(_entry_to_json(entry), ensure_ascii=False, sort_keys=False) + "\n"
+
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+    return entry
+
+
 def append_change(
     path: Path,
     *,
@@ -79,32 +214,27 @@ def append_change(
     changed: dict[str, str],
     source: str,
     quality: dict[str, Any] | None = None,
+    kind: str = KIND_CHANGE,
+    reverts_sequence: int | None = None,
+    milestone: str | None = None,
 ) -> ChangeEntry:
-    """Append one change line, creating the file if needed.
-
-    The write is a single `O_APPEND` write of one newline-terminated line, so a
-    concurrent reader never sees a half line.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    entry = ChangeEntry(
-        sequence=_next_sequence(path),
-        at=_now(),
-        source=source,
-        template_id=template_id,
-        template_version=template_version,
-        engine_version=engine_version,
-        parameters=dict(parameters),
-        changed=dict(changed),
-        quality=quality or {},
+    """Append one change line, creating the file if needed."""
+    return append_entry(
+        path,
+        prepare_change(
+            path,
+            template_id=template_id,
+            template_version=template_version,
+            engine_version=engine_version,
+            parameters=parameters,
+            changed=changed,
+            source=source,
+            quality=quality,
+            kind=kind,
+            reverts_sequence=reverts_sequence,
+            milestone=milestone,
+        ),
     )
-    line = json.dumps(_entry_to_json(entry), ensure_ascii=False, sort_keys=False) + "\n"
-
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-    try:
-        os.write(fd, line.encode("utf-8"))
-    finally:
-        os.close(fd)
-    return entry
 
 
 def read_changes(path: Path) -> list[ChangeEntry]:
@@ -138,7 +268,12 @@ def read_changes(path: Path) -> list[ChangeEntry]:
 
 
 def replay(path: Path, upto: int | None = None) -> ChangeEntry:
-    """The design state at `upto` (1-based line number), default the last line."""
+    """The design state at `upto` (1-based line number), default the last line.
+
+    Replay is *from the top*: the state at a position is the full parameter set
+    that line recorded, which is itself the result of every line before it.  No
+    separate state table exists to disagree with (ADR-0015/0023).
+    """
     entries = read_changes(path)
     if upto is None:
         return entries[-1]
@@ -152,6 +287,99 @@ def replay(path: Path, upto: int | None = None) -> ChangeEntry:
 
 def iter_changes(path: Path) -> Iterator[ChangeEntry]:
     return iter(read_changes(path))
+
+
+# -- undo / redo, recovered from the log -----------------------------------
+#
+# The "stacks" below are not stored anywhere; they are recomputed from the
+# record every time.  That is deliberate: a stored stack would be a second
+# source of truth that could drift from the log after a crash.
+
+
+def undo_target(entries: list[ChangeEntry]) -> ChangeEntry | None:
+    """The change an undo would reverse, or None when there is nothing to undo.
+
+    The template's defaults line is not undoable — there is no earlier state to
+    return to, and "undo the template" is not a user-level action.
+    """
+    applied = _applied_changes(entries)
+    return applied[-1] if applied else None
+
+
+def redo_target(entries: list[ChangeEntry]) -> ChangeEntry | None:
+    """The change a redo would re-apply, or None when nothing was undone."""
+    undone = _undone_changes(entries)
+    return undone[-1][0] if undone else None
+
+
+def redo_anchor(entries: list[ChangeEntry]) -> int | None:
+    """The undo line a redo would answer, so the redo line can name it."""
+    undone = _undone_changes(entries)
+    return undone[-1][1] if undone else None
+
+
+def reverse_of(entry: ChangeEntry, entries: list[ChangeEntry]) -> dict[str, str]:
+    """The parameter values that undo `entry`: what each key was just before it.
+
+    Every line records the full parameter set after it, so "just before" is the
+    previous line's parameters — no separate diff chain to reconstruct.
+    """
+    before = entries[entry.sequence - 2] if entry.sequence >= 2 else None
+    if before is None:
+        return {}
+    return {
+        name: before.parameters[name]
+        for name in entry.changed
+        if name in before.parameters
+    }
+
+
+def _applied_changes(entries: list[ChangeEntry]) -> list[ChangeEntry]:
+    by_sequence = {entry.sequence: entry for entry in entries}
+    applied: list[int] = []
+    undone: list[int] = []
+
+    for entry in entries:
+        if entry.is_milestone:
+            continue  # a marker is not a change; it leaves undo/redo untouched
+        if entry.source == SOURCE_UNDO:
+            target = entry.reverts_sequence
+            if target in applied:
+                applied.remove(target)
+                undone.append(target)
+        elif entry.source == SOURCE_REDO:
+            undo_line = by_sequence.get(entry.reverts_sequence or -1)
+            target = undo_line.reverts_sequence if undo_line else None
+            if target in undone:
+                undone.remove(target)
+                applied.append(target)
+        elif entry.source != SOURCE_TEMPLATE_SELECTED:
+            applied.append(entry.sequence)
+            undone.clear()  # a new change discards the redo path
+
+    return [by_sequence[sequence] for sequence in applied if sequence in by_sequence]
+
+
+def _undone_changes(entries: list[ChangeEntry]) -> list[tuple[ChangeEntry, int]]:
+    """Changes undone and still redoable, paired with the undo line that undid them."""
+    by_sequence = {entry.sequence: entry for entry in entries}
+    undone: list[tuple[int, int]] = []
+
+    for entry in entries:
+        if entry.is_milestone:
+            continue
+        if entry.source == SOURCE_UNDO:
+            target = entry.reverts_sequence
+            if target is not None and all(target != sequence for sequence, _ in undone):
+                undone.append((target, entry.sequence))
+        elif entry.source == SOURCE_REDO:
+            undo_line = by_sequence.get(entry.reverts_sequence or -1)
+            target = undo_line.reverts_sequence if undo_line else None
+            undone = [(s, u) for s, u in undone if s != target]
+        elif entry.source != SOURCE_TEMPLATE_SELECTED:
+            undone.clear()
+
+    return [(by_sequence[sequence], undo) for sequence, undo in undone if sequence in by_sequence]
 
 
 def _next_sequence(path: Path) -> int:
@@ -170,12 +398,15 @@ def _entry_to_json(entry: ChangeEntry) -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "sequence": entry.sequence,
         "recorded_at": entry.at,
+        "kind": entry.kind,
         "source_channel": entry.source,
         "template": {"id": entry.template_id, "version": entry.template_version},
         "engine_version": entry.engine_version,
         "parameters": entry.parameters,
         "changed": entry.changed,
         "quality": entry.quality,
+        "reverts_sequence": entry.reverts_sequence,
+        "milestone": entry.milestone,
     }
 
 
@@ -192,6 +423,11 @@ def _entry_from_json(payload: dict[str, Any], number: int) -> ChangeEntry:
             parameters=dict(payload["parameters"]),
             changed=dict(payload.get("changed") or {}),
             quality=dict(payload.get("quality") or {}),
+            # Lines written before these fields existed are plain changes; the
+            # defaults keep an old RFQ replayable instead of unreadable.
+            kind=payload.get("kind") or KIND_CHANGE,
+            reverts_sequence=payload.get("reverts_sequence"),
+            milestone=payload.get("milestone"),
         )
     except (KeyError, TypeError) as exc:
         raise DerivationFailure(
