@@ -14,9 +14,13 @@
 
 import {
   ApiFailure,
+  addUnmetRequirement,
   changeParameters,
-  createRecord,
+  createRfq,
+  editCustomer,
   fetchChanges,
+  fetchRevision,
+  fetchRfq,
   fetchTemplates,
   type ChangeLine,
   type ParameterSpec,
@@ -24,6 +28,7 @@ import {
   type Template,
 } from "./api";
 import { empty, failed, startLoading, succeeded, visibleModel, type PreviewState } from "./previewState";
+import { fromServer, summarise, type RfqReadModel } from "./rfqView";
 import { createViewer, type Viewer } from "./viewer";
 
 const root = document.querySelector<HTMLDivElement>("#app");
@@ -36,6 +41,38 @@ root.innerHTML = `
   </header>
 
   <main class="layout">
+    <section class="panel rfq" aria-label="RFQ">
+      <h2>RFQ</h2>
+      <p id="rfq-design" class="hint">正在创建 RFQ…</p>
+      <form id="customer-form" class="parameter-form">
+        <label class="parameter">
+          <span class="parameter-name">客户</span>
+          <input name="name" autocomplete="off" placeholder="客户名称" />
+          <span class="parameter-hint">必填</span>
+        </label>
+        <label class="parameter">
+          <span class="parameter-name">联系人</span>
+          <input name="contact" autocomplete="off" placeholder="可选" />
+          <span class="parameter-hint">可选</span>
+        </label>
+        <label class="parameter">
+          <span class="parameter-name">备注</span>
+          <input name="note" autocomplete="off" placeholder="可选" />
+          <span class="parameter-hint">可选</span>
+        </label>
+      </form>
+      <p id="rfq-error" class="error" role="alert" hidden></p>
+      <h3 class="subhead">未满足需求</h3>
+      <ul id="unmet-requirements" class="violations"></ul>
+      <form id="unmet-form" class="parameter-form">
+        <label class="parameter">
+          <span class="parameter-name">这次没做到的</span>
+          <input name="text" autocomplete="off" placeholder="例如:这里要加个卡扣" />
+          <span class="parameter-hint">记在 RFQ 上,不进意图记录</span>
+        </label>
+      </form>
+    </section>
+
     <section class="panel templates" aria-label="部件族模板">
       <h2>部件族</h2>
       <div id="templates" class="template-list"></div>
@@ -83,10 +120,16 @@ const measurementsEl = must<HTMLDListElement>("#measurements");
 const violationsEl = must<HTMLUListElement>("#violations");
 const changesEl = must<HTMLOListElement>("#changes");
 const canvas = must<HTMLCanvasElement>("#canvas");
+const rfqDesignEl = must<HTMLParagraphElement>("#rfq-design");
+const customerFormEl = must<HTMLFormElement>("#customer-form");
+const rfqErrorEl = must<HTMLParagraphElement>("#rfq-error");
+const unmetEl = must<HTMLUListElement>("#unmet-requirements");
+const unmetFormEl = must<HTMLFormElement>("#unmet-form");
 
 let viewer: Viewer | null = null;
 let template: Template | null = null;
 let revision: Revision | null = null;
+let rfq: RfqReadModel | null = null;
 let preview: PreviewState = empty();
 let inFlight = 0;
 
@@ -99,6 +142,96 @@ function must<T extends Element>(selector: string): T {
 function setPreview(next: PreviewState): void {
   preview = next;
   renderPreview();
+}
+
+/**
+ * Render the RFQ panel.
+ *
+ * The one thing this must never blur is which design the RFQ belongs to
+ * (ADR-0024): the customer fields are commercial data, the change log is the
+ * design, and `designLine` says out loud that they are two documents.
+ */
+function renderRfq(): void {
+  if (!rfq) {
+    rfqDesignEl.textContent = "正在创建 RFQ…";
+    unmetEl.innerHTML = "";
+    return;
+  }
+
+  const summary = summarise(rfq);
+  rfqDesignEl.textContent = `${summary.heading} · ${summary.designLine}`;
+
+  const nameInput = customerFormEl.elements.namedItem("name") as HTMLInputElement | null;
+  const contactInput = customerFormEl.elements.namedItem("contact") as HTMLInputElement | null;
+  const noteInput = customerFormEl.elements.namedItem("note") as HTMLInputElement | null;
+  if (nameInput) nameInput.value = rfq.customer.name;
+  if (contactInput) contactInput.value = rfq.customer.contact;
+  if (noteInput) noteInput.value = rfq.customer.note;
+
+  unmetEl.innerHTML = "";
+  if (summary.unmetRequirements.length === 0) {
+    const emptyItem = document.createElement("li");
+    emptyItem.className = "violation none";
+    emptyItem.textContent = "本次没有记录未满足需求。";
+    unmetEl.append(emptyItem);
+    return;
+  }
+  summary.unmetRequirements.forEach((entry) => {
+    const item = document.createElement("li");
+    item.className = "violation";
+    const head = document.createElement("strong");
+    head.textContent = entry.text;
+    const body = document.createElement("span");
+    body.textContent = entry.reason || "未说明原因";
+    item.append(head, body);
+    unmetEl.append(item);
+  });
+}
+
+async function saveCustomer(): Promise<void> {
+  if (!rfq) return;
+
+  const data = new FormData(customerFormEl);
+  const fields = {
+    name: String(data.get("name") ?? "").trim(),
+    contact: String(data.get("contact") ?? "").trim(),
+    note: String(data.get("note") ?? "").trim(),
+  };
+
+  rfqErrorEl.hidden = true;
+  try {
+    rfq = fromServer(await editCustomer(rfq.rfqId, fields));
+    renderRfq();
+  } catch (error) {
+    const failure = error instanceof ApiFailure
+      ? error.failure
+      : { kind: "network", message: (error as Error).message };
+    rfqErrorEl.hidden = false;
+    rfqErrorEl.textContent = failure.message;
+    renderRfq();
+  }
+}
+
+async function addUnmet(): Promise<void> {
+  if (!rfq) return;
+
+  const data = new FormData(unmetFormEl);
+  const text = String(data.get("text") ?? "").trim();
+  if (!text) return;
+
+  rfqErrorEl.hidden = true;
+  try {
+    rfq = fromServer(await addUnmetRequirement(rfq.rfqId, { text }));
+    unmetFormEl.reset();
+    renderRfq();
+    // The design did not change, so the change log is deliberately not reloaded.
+  } catch (error) {
+    const failure = error instanceof ApiFailure
+      ? error.failure
+      : { kind: "network", message: (error as Error).message };
+    rfqErrorEl.hidden = false;
+    rfqErrorEl.textContent = failure.message;
+  }
 }
 
 function renderPreview(): void {
@@ -301,25 +434,32 @@ async function refreshLog(recordId: string): Promise<void> {
 async function openTemplate(chosen: Template): Promise<void> {
   template = chosen;
   parameterErrorEl.hidden = true;
+  rfqErrorEl.hidden = true;
   formEl.innerHTML = "";
   measurementsEl.innerHTML = "";
   violationsEl.innerHTML = "";
   changesEl.innerHTML = "";
   revision = null;
+  rfq = null;
   setPreview(startLoading(preview, 1));
 
   try {
-    const created = await createRecord(chosen.id);
-    revision = created;
+    // Create through the container route: the RFQ is the document the user is
+    // making, and its design comes out of the same call.
+    const created = await createRfq(chosen.id, { name: "" });
+    const r = await fetchRfq(created.rfq_id);
+    rfq = fromServer(r);
+    revision = await fetchRevision(r.design.read_url);
+    renderRfq();
     setPreview(succeeded(preview, {
-      revision: created.revision,
-      glbUrl: created.glb_url,
-      envelopeMm: created.envelope_mm,
+      revision: revision.revision,
+      glbUrl: revision.glb_url,
+      envelopeMm: revision.envelope_mm,
     }));
     renderParameters();
-    renderDetails(created);
-    renderViolations(created);
-    await refreshLog(created.record_id);
+    renderDetails(revision);
+    renderViolations(revision);
+    await refreshLog(revision.record_id);
   } catch (error) {
     const failure = error instanceof ApiFailure
       ? error.failure
@@ -330,6 +470,19 @@ async function openTemplate(chosen: Template): Promise<void> {
 
 async function bootstrap(): Promise<void> {
   viewer = createViewer(canvas);
+
+  // The two RFQ forms write to the container, never to the change log.
+  customerFormEl.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void saveCustomer();
+  });
+  customerFormEl.querySelectorAll("input").forEach((input) => {
+    input.addEventListener("change", () => void saveCustomer());
+  });
+  unmetFormEl.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void addUnmet();
+  });
 
   try {
     const templates = await fetchTemplates();

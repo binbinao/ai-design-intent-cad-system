@@ -33,6 +33,56 @@ export type RfqReadModel = {
   };
 };
 
+export type RfqRaw = {
+  rfq_id: string;
+  created_at: string;
+  customer: { name: string; contact: string; note: string };
+  material: { grade: string; density_g_cm3: number | null; density_source: string };
+  unmet_requirements: { text: string; reason: string; recorded_at: string }[];
+  intent_record: { id: string; change_count: number; latest_revision: number };
+  design: {
+    read_url: string;
+    glb_url: string;
+    step_url: string;
+    template: { id: string; version: string };
+    parameters: Record<string, string>;
+  };
+};
+
+/** Map the server's snake_case payload onto the screen's names. */
+export function fromServer(raw: RfqRaw): RfqReadModel {
+  return {
+    rfqId: raw.rfq_id,
+    customer: {
+      name: raw.customer.name,
+      contact: raw.customer.contact,
+      note: raw.customer.note,
+    },
+    material: {
+      grade: raw.material.grade,
+      densityGCm3: raw.material.density_g_cm3,
+      densitySource: raw.material.density_source,
+    },
+    unmetRequirements: raw.unmet_requirements.map((entry) => ({
+      text: entry.text,
+      reason: entry.reason,
+      recordedAt: entry.recorded_at,
+    })),
+    intentRecord: {
+      id: raw.intent_record.id,
+      changeCount: raw.intent_record.change_count,
+      latestRevision: raw.intent_record.latest_revision,
+    },
+    design: {
+      readUrl: raw.design.read_url,
+      glbUrl: raw.design.glb_url,
+      stepUrl: raw.design.step_url,
+      template: raw.design.template,
+      parameters: raw.design.parameters,
+    },
+  };
+}
+
 export type RfqSummary = {
   /** The heading: who asked, never the internal id. */
   heading: string;

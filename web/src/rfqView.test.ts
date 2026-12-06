@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   canAttach,
+  fromServer,
   refuseAnotherDesign,
   summarise,
   type RfqReadModel,
@@ -80,5 +81,39 @@ describe("RFQ view model", () => {
 
     expect(canAttach(model, "a1b2c3d4e5f6")).toBe(true);
     expect(refuseAnotherDesign(model, "a1b2c3d4e5f6")).toBeNull();
+  });
+});
+
+describe("reading the server's RFQ payload", () => {
+  it("reads the snake_case payload the server actually sends", () => {
+    const model = fromServer({
+      rfq_id: "a1b2c3d4e5f6",
+      created_at: "2026-01-01T00:00:00Z",
+      customer: { name: "上海某汽车零部件", contact: "张工", note: "" },
+      material: { grade: "PA66-GF30", density_g_cm3: 1.36, density_source: "builtin_table" },
+      unmet_requirements: [
+        { text: "这里要加个卡扣", reason: "模板没有卡扣参数", recorded_at: "2026-01-02T00:00:00Z" },
+      ],
+      intent_record: { id: "a1b2c3d4e5f6", change_count: 2, latest_revision: 2 },
+      design: {
+        read_url: "/api/records/a1b2c3d4e5f6",
+        glb_url: "/api/records/a1b2c3d4e5f6/preview/design-0002.glb",
+        step_url: "/api/records/a1b2c3d4e5f6/export/step",
+        template: { id: "bracket", version: "sha256:abcdef" },
+        parameters: { length: "120 mm" },
+      },
+    });
+
+    expect(model.rfqId).toBe("a1b2c3d4e5f6");
+    expect(model.customer.name).toBe("上海某汽车零部件");
+    expect(model.material.densityGCm3).toBe(1.36);
+    expect(model.intentRecord.changeCount).toBe(2);
+    expect(model.design.readUrl).toBe("/api/records/a1b2c3d4e5f6");
+    expect(model.unmetRequirements).toEqual([
+      { text: "这里要加个卡扣", reason: "模板没有卡扣参数", recordedAt: "2026-01-02T00:00:00Z" },
+    ]);
+
+    // And it summarises without a further conversion step.
+    expect(summarise(model).designLine).toContain("2 条变更");
   });
 });
