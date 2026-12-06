@@ -78,7 +78,10 @@ def validate(template: Template, changes: dict[str, str]) -> dict[str, str]:
             if spec.values and choice not in spec.values:
                 raise _refusal(
                     f"参数 {name} 只能取 {', '.join(spec.values)},收到 {choice!r}",
-                    "choice 类参数不接受自由文本。",
+                    "choice 类参数不接受自由文本,请从列出的取值里选一个。",
+                    parameter=name,
+                    value=choice,
+                    values=", ".join(spec.values),
                 )
             normalised[name] = choice
     return normalised

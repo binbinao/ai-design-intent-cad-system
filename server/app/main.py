@@ -58,6 +58,27 @@ _STATUS_BY_KIND = {
     ErrorKind.EXPORT_FAILED: 500,
 }
 
+#: How a channel is spelled on screen.  The record keeps the token (ADR-0023:
+#: it is a stable field, not prose); the label is derived where it is shown, so
+#: adding a channel never rewrites history.  Unknown tokens fall back to
+#: themselves rather than being refused — the NL ticket chooses its own token,
+#: and a history line written by an older build must still render.
+_SOURCE_LABELS = {
+    "template_selected": "模板默认值",
+    "direct_edit": "直接编辑",
+    "natural_language": "自然语言",
+}
+
+#: The channels a change may claim to come from.  Deliberately a closed set:
+#: a record whose provenance is "whatever the browser felt like" cannot answer
+#: "was this spoken or typed?".
+#:
+#: `nl` is accepted as an alias because the NL-mapping ticket is written in
+#: parallel and may use either spelling; it is normalised on write, so the
+#: record only ever contains one token per channel and history stays queryable.
+_CHANNEL_ALIASES = {"nl": "natural_language"}
+_ACCEPTED_CHANNELS = frozenset({"direct_edit", "natural_language", "nl"})
+
 _ENGINE_CHECKED: dict[str, str] = {}
 
 
@@ -77,6 +98,10 @@ class CreateRecordRequest(BaseModel):
 class ParameterChangeRequest(BaseModel):
     changes: dict[str, str] = Field(min_length=1)
     source_channel: str = "direct_edit"
+    #: The revision the panel was showing when the user typed.  Optional: a
+    #: caller that does not claim to have seen a specific revision cannot be
+    #: in conflict with what it never saw.
+    base_revision: int | None = None
 
 
 def create_app() -> FastAPI:
@@ -147,12 +172,31 @@ def create_app() -> FastAPI:
         current = intent.replay(paths.intent_file)
         template = load_template(_template_dir(settings, current.template_id))
 
+        if request.source_channel not in _ACCEPTED_CHANNELS:
+            raise DerivationFailure(
+                kind=ErrorKind.INVALID_PARAMETERS,
+                message=(
+                    f"未知的修改通道:{request.source_channel!r};"
+                    f"只接受 {', '.join(sorted(_ACCEPTED_CHANNELS))}"
+                ),
+                fields={"source_channel": request.source_channel},
+            )
+        channel = _CHANNEL_ALIASES.get(request.source_channel, request.source_channel)
+
         # Checked against the template's declared ranges before the engine is
         # asked anything: a plainly impossible value is not worth a build, and
         # it must not reach the record.
         changes = parameters.validate(template, request.changes)
         revised = {**current.parameters, **changes}
         revision = current.sequence + 1
+
+        # ADR-0008: two channels write the same parameter set, the later write
+        # wins, and both writes stay in the record.  "Later" is decided by the
+        # server's own sequence, not by the browser's clock — the write that
+        # arrives second is the one that wins.  The panel's `base_revision` is
+        # only used to *notice* that something arrived in between; it never
+        # changes the outcome.
+        conflict = _conflict(paths.intent_file, request.base_revision, current.sequence)
 
         intent.append_change(
             paths.intent_file,
@@ -161,7 +205,7 @@ def create_app() -> FastAPI:
             engine_version=current.engine_version,
             parameters=revised,
             changed=changes,
-            source=request.source_channel,
+            source=channel,
             quality=current.quality,
         )
 
@@ -177,7 +221,10 @@ def create_app() -> FastAPI:
         # Now that the geometry exists, restate the mass the change produced, so
         # the *next* change can say what it improved on.
         _amend_last_line_quality(paths.intent_file, derivation.quality())
-        return _record_payload(paths, derivation, template, revision=revision)
+
+        payload = _record_payload(paths, derivation, template, revision=revision)
+        payload["conflict"] = conflict
+        return payload
 
     @app.get("/api/records/{record_id}/changes")
     def list_changes(record_id: str) -> dict[str, Any]:
@@ -322,11 +369,50 @@ def _change_payload(entry: intent.ChangeEntry) -> dict[str, Any]:
         "sequence": entry.sequence,
         "recorded_at": entry.at,
         "source_channel": entry.source,
+        "source_label": _SOURCE_LABELS.get(entry.source, entry.source),
         "template": {"id": entry.template_id, "version": entry.template_version},
         "engine_version": entry.engine_version,
         "changed": entry.changed,
         "parameters": entry.parameters,
         "quality": entry.quality,
+    }
+
+
+def _conflict(
+    intent_file: Path, base_revision: int | None, actual_revision: int
+) -> dict[str, Any] | None:
+    """What the caller missed while it was typing, or `None`.
+
+    A conflict is reported, never resolved by refusing: the later write is
+    applied on top of the earlier one (ADR-0008).  The panel needs to be able to
+    say *which* change it just overwrote, so the lines the caller had not seen
+    are listed with their channel, their changed values and their mass — the
+    same three things the history panel shows.
+    """
+    if base_revision is None or base_revision >= actual_revision:
+        return None
+
+    missed = [
+        entry
+        for entry in intent.read_changes(intent_file)
+        if entry.sequence > base_revision
+    ]
+    if not missed:
+        return None
+
+    return {
+        "expected_revision": base_revision,
+        "actual_revision": actual_revision,
+        "superseded": [_change_payload(entry) for entry in missed],
+        "message": (
+            f"你手上的面板停在第 {base_revision} 版,记录已经到第 {actual_revision} 版:"
+            + ";".join(
+                f"第 {entry.sequence} 版({_SOURCE_LABELS.get(entry.source, entry.source)})把 "
+                + ", ".join(f"{name} 改成 {value}" for name, value in entry.changed.items())
+                for entry in missed
+            )
+            + "。本次修改按「后写入者生效」覆盖了它,两条变更都留在记录里。"
+        ),
     }
 
 

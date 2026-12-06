@@ -6,11 +6,21 @@ derivation service and the UI need (name, type, range, unit, default) and
 nothing else.
 
 `generator.toml` is TOML; Python 3.11+ ships `tomllib`, so no dependency.
+
+The one thing the engine's schema cannot hold is prose: a parameter's display
+label and its meaning for a semi-professional user.  `generator.toml` rejects any
+parameter field beyond `type/values/labels/codes/min/max/step/digits/unit/default/escape`,
+so a `description` key makes the engine refuse the whole package (measured:
+``unknown field `description` ``).  Those two strings therefore live in a sidecar
+file next to the manifest, and — because they are not geometry — the sidecar is
+deliberately *excluded* from the template version digest.  Fixing a typo in a
+label must not make every existing RFQ unopenable.
 """
 
 from __future__ import annotations
 
 import hashlib
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +33,10 @@ from app.errors import DerivationFailure, ErrorKind
 #: re-derive different geometry after a template upgrade.
 _HASHED_SUFFIXES = (".toml", ".sc")
 
+#: Display-only sidecars (`parameters.zh.toml`).  Matched by name so a family can
+#: ship several languages without any of them becoming part of the identity.
+_DOC_FILE = re.compile(r"^parameters\.[a-z]{2}(-[A-Z]{2})?\.toml$")
+
 
 @dataclass(frozen=True)
 class ParameterSpec:
@@ -33,6 +47,10 @@ class ParameterSpec:
     minimum: float | None = None
     maximum: float | None = None
     values: tuple[str, ...] = ()
+    #: Human-readable name for the panel; falls back to the identifier.
+    label: str = ""
+    #: What the number *means* to a semi-professional, in one sentence.
+    meaning: str = ""
 
     @property
     def is_numeric(self) -> bool:
@@ -41,6 +59,8 @@ class ParameterSpec:
     def describe(self) -> dict[str, object]:
         described: dict[str, object] = {
             "name": self.name,
+            "label": self.label or self.name,
+            "meaning": self.meaning,
             "type": self.type,
             "unit": self.unit,
             "default": self.default,
@@ -97,6 +117,7 @@ def load_template(directory: Path) -> Template:
         )
 
     parameters: dict[str, ParameterSpec] = {}
+    labels, meanings = _read_docs(directory)
     for name, raw in (manifest.get("parameters") or {}).items():
         parameters[name] = ParameterSpec(
             name=name,
@@ -106,6 +127,8 @@ def load_template(directory: Path) -> Template:
             minimum=raw.get("min"),
             maximum=raw.get("max"),
             values=tuple(raw.get("values") or ()),
+            label=labels.get(name, ""),
+            meaning=meanings.get(name, ""),
         )
     if not parameters:
         raise DerivationFailure(
@@ -123,18 +146,45 @@ def load_template(directory: Path) -> Template:
     )
 
 
+def _read_docs(directory: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """The panel's prose for this family: `[labels]` and `[meanings]`.
+
+    Missing file or missing key is not an error — a template whose parameters
+    have no prose yet still derives — but the panel will show the raw
+    identifier, and `test_parameter_panel.py` pins that both shipped families do
+    carry prose.
+    """
+    merged: dict[str, dict[str, str]] = {"labels": {}, "meanings": {}}
+    for path in sorted(directory.iterdir()):
+        if not path.is_file() or not _DOC_FILE.match(path.name):
+            continue
+        try:
+            payload = tomllib.loads(path.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            raise DerivationFailure(
+                kind=ErrorKind.INVALID_PARAMETERS,
+                message=f"参数说明文件解析失败:{path}",
+                detail=str(exc),
+            ) from exc
+        for field in merged:
+            for name, text in (payload.get(field) or {}).items():
+                merged[field].setdefault(name, str(text))
+    return merged["labels"], merged["meanings"]
+
+
 def template_version(directory: Path) -> str:
     """A content digest of the template folder.
 
     Content, not mtime: two checkouts of the same template must agree, and any
     edit to `generator.toml` or the `.sc` model must change the digest — that is
-    what makes an old intent record replayable.
+    what makes an old intent record replayable.  Display-only sidecars are
+    excluded on purpose (see the module docstring).
     """
     digest = hashlib.sha256()
     files = sorted(
         path
         for path in directory.rglob("*")
-        if path.is_file() and path.suffix in _HASHED_SUFFIXES
+        if path.is_file() and path.suffix in _HASHED_SUFFIXES and not _DOC_FILE.match(path.name)
     )
     if not files:
         raise DerivationFailure(
