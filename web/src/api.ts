@@ -7,7 +7,7 @@
  */
 
 import type { ChangeLinePayload } from "./changeLog";
-import type { Applied, Template } from "./parameterPanel";
+import type { Applied, Conflict, Template } from "./parameterPanel";
 import type { Failure, Violation } from "./previewState";
 import type { RfqRaw } from "./rfqView";
 
@@ -74,6 +74,8 @@ export type Revision = Applied & {
   engine_version: string;
   /** Present only on a milestone's response. */
   milestone?: { label: string };
+  /** Present only when this revision was reached by adopting a suggestion. */
+  conflict?: Conflict | null;
 };
 
 export type HistoryEntry = {
@@ -256,4 +258,29 @@ export async function addMilestone(recordId: string, label: string): Promise<Rev
       body: JSON.stringify({ label }),
     }),
   );
+}
+
+/**
+ * Adopt one DFM fix suggestion (ADR-0007).
+ *
+ * `changes` is sent back verbatim: the suggestion the user read is the change
+ * that gets applied, rather than a re-computed one they never saw.  `baseRevision`
+ * lets the server say what arrived while this row was on screen.
+ */
+export async function adoptFix(request: {
+  record_id: string;
+  base_revision: number;
+  changes: Record<string, string>;
+  violation_id: string;
+}): Promise<Revision> {
+  const response = await fetch(`/api/records/${request.record_id}/dfm-fixes/adopt`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      changes: request.changes,
+      violation_id: request.violation_id,
+      base_revision: request.base_revision,
+    }),
+  });
+  return readJson<Revision>(response);
 }

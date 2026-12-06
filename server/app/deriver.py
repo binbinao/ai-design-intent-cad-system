@@ -33,9 +33,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from app import dfm, intent
+from app import dfm, fixes, intent
 from app.engine import EngineSession
 from app.errors import DerivationFailure, ErrorKind
+from app.mass import mass_g as mass_of
 from app.rfq import Material, Rfq, UnmetRequirement
 from app.settings import Settings
 from app.template import Template, load_template
@@ -228,7 +229,16 @@ def derive_parameters(
                 detail=repr(inserted)[:1000],
             )
 
+        # `generator.insert` only applies the parameters the *ordering code*
+        # carries (measured on 0.56.0: on the enclosure that is the five
+        # dimensional fields, so `boss_diameter` and friends are silently
+        # dropped).  Everything else has to be pushed into the link afterwards,
+        # or a parameter the panel shows would have no effect on the geometry —
+        # and a fix suggestion naming that parameter could never come true.
+        _apply_link_parameters(engine, inserted, template, engine_parameters)
+
         measured = engine.call_tool("measure", {"summary": True})
+        volume = _volume_from(inserted, measured)
 
         # -- geometry tier, after the body exists (ADR-0011) -----------------
         thickness = engine.call_command(
@@ -238,6 +248,21 @@ def derive_parameters(
         violations = dfm.check_draft(_degrees(engine_parameters["draft_angle"]))
         if isinstance(thickness, dict):
             violations += dfm.check_wall_thickness(thickness)
+
+        # ADR-0007's other half: every violation arrives with a fix whose cost
+        # was measured.  This runs *before* the exports and before anything is
+        # read back, because each probe is a `batch {dry_run: true}` that
+        # rebuilds hypothetically and rolls itself back — the design, and the
+        # numbers below, are the untouched ones.
+        violations = fixes.suggest_fixes(
+            engine,
+            template=template,
+            parameters=engine_parameters,
+            violations=violations,
+            component=inserted.get("component"),
+            density_g_cm3=material.density_g_cm3,
+            volume_mm3=volume,
+        )
 
         # The 3D half of "where is it": paint each wall violation's face, so the
         # browser can point at the same patch the list row names.  The preview
@@ -253,10 +278,7 @@ def derive_parameters(
         _export(engine, step_path, "step")
 
     envelope = _envelope_from(inserted, measured)
-    volume = float(inserted.get("volume_mm3") or 0.0)
-    mass_g = None
-    if material.density_g_cm3 is not None:
-        mass_g = volume * float(material.density_g_cm3) / 1000.0
+    mass_g = mass_of(volume, material.density_g_cm3)
 
     return Derivation(
         glb_path=glb_path,
@@ -293,6 +315,14 @@ def derive_parameters(
                     "min_draft_deg": dfm.MIN_DRAFT_DEG,
                 },
                 "highlighted": painted,
+                # The fixes, in the same order as the violations, so a client
+                # that wants only the suggestions does not have to walk the
+                # violation list.  Each is the measured cost of that one change.
+                "suggestions": [
+                    violation.suggestion.as_dict()
+                    for violation in violations
+                    if violation.suggestion is not None
+                ],
             },
         },
     )
@@ -386,6 +416,78 @@ def _unpaint(engine: EngineSession, painted: list[dict[str, Any]]) -> None:
             )
         except DerivationFailure:
             return
+
+
+def _apply_link_parameters(
+    engine: EngineSession,
+    inserted: dict[str, Any],
+    template: Template,
+    engine_parameters: dict[str, Any],
+) -> None:
+    """Push the parameters `generator.insert` did not carry into the link.
+
+    Measured on 0.56.0, and surprising enough to be worth stating: `insert` with
+    an explicit `parameters` map applies **only the fields the ordering-code
+    template mentions**.  On the enclosure that is `cavity_length`,
+    `cavity_width`, `cavity_depth`, `wall_thickness` and `draft_angle`; the
+    response's own `parameters` echo proves the other four were dropped, and
+    changing `boss_diameter` from 6 to 10.5 through `insert` alone leaves the
+    volume at 46011.98 mm³ while the same change through the link moves it to
+    46478.50 mm³.
+
+    That matters beyond cosmetics: the panel shows every declared parameter, and
+    a fix suggestion can name any of them.  If a parameter never reaches the
+    geometry, the design silently ignores the user's number and the suggestion's
+    promised mass can never be delivered — so the link is where the rest go.
+
+    A parameter the *design* does not declare (`closure_type` on the enclosure:
+    the template documents it as recorded-but-not-driving) is dropped rather
+    than fatal — there is nothing to build with it.  But a value the design *can*
+    take and *refuses* (`boss_hole_diameter` wider than `boss_diameter`) is a
+    real problem with the record and must be reported: deriving the defaults
+    instead would show the user a model their record does not describe, which is
+    exactly the stale-geometry failure ADR-0013 forbids.
+
+    The two cases are told apart by the engine's own wording, because that is the
+    only structure it offers: ``unknown parameter `x` `` means the model has no
+    such knob, anything else is a build failure worth raising.
+    """
+    carried = {str(name) for name in (inserted.get("parameters") or {})}
+    extras = {
+        name: value for name, value in engine_parameters.items() if name not in carried
+    }
+    component = inserted.get("component")
+    if not extras or component is None:
+        return
+
+    for name, value in extras.items():
+        try:
+            engine.call_command(
+                "component.set_link_parameters",
+                {"component": component, "parameters": {name: value}, "merge": True},
+            )
+        except DerivationFailure as failure:
+            if "unknown parameter" in failure.message:
+                continue
+            raise DerivationFailure(
+                kind=ErrorKind.INVALID_PARAMETERS,
+                message=f"意图记录的参数 {name} = {value} 无法建出模型:{failure.message}",
+                detail="引擎在链接参数后才报告这个组合不成立;记录里没有可用的几何。",
+                fields={"parameter": name, "value": str(value)},
+            ) from failure
+
+
+def _volume_from(inserted: dict[str, Any], measured: Any) -> float:
+    """The built body's volume, preferring the post-link measurement.
+
+    `insert`'s own `volume_mm3` is measured before `_apply_link_parameters` ran,
+    so it is only a fallback for a template whose geometry needs no extras.
+    """
+    if isinstance(measured, dict):
+        total = (measured.get("total") or {}).get("volume_mm3")
+        if total is not None:
+            return float(total)
+    return float(inserted.get("volume_mm3") or 0.0)
 
 
 def _engine_parameters(template: Template, recorded: dict[str, str]) -> dict[str, Any]:

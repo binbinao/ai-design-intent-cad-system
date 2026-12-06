@@ -152,6 +152,20 @@ class MilestoneRequest(BaseModel):
     label: str
 
 
+class AdoptFixRequest(BaseModel):
+    """Adopting one suggestion: the change, and which line it came from.
+
+    The parameters travel with the request rather than being looked up from the
+    previous response, because the record may have grown since the suggestion was
+    shown — and a suggestion computed against revision N must not be silently
+    applied to revision N+3.  `base_revision` is how that is noticed.
+    """
+
+    changes: dict[str, str] = Field(min_length=1)
+    violation_id: str = ""
+    base_revision: int | None = None
+
+
 def create_app() -> FastAPI:
     app = FastAPI(title="AI design-intent CAD system", version="0.1.0")
 
@@ -315,6 +329,61 @@ def create_app() -> FastAPI:
             parameters=revised,
             changed=changes,
             source=channel,
+        )
+        derivation = _derive_entry(
+            settings, paths, template, entry, material=rfq_document.material
+        )
+        entry = _with_quality(entry, derivation)
+        intent.append_entry(paths.intent_file, entry)
+
+        payload = _record_payload(
+            paths, derivation, template, entry.sequence, entries=[*entries, entry]
+        )
+        payload["conflict"] = conflict
+        return payload
+
+    @app.post("/api/records/{record_id}/dfm-fixes/adopt")
+    def adopt_fix(record_id: str, request: AdoptFixRequest) -> dict[str, Any]:
+        """Apply one suggestion, as one line of history (ADR-0007).
+
+        Mechanically this is a parameter change — the suggestion's `changes` are
+        exactly what a direct edit would carry — so it goes through the same
+        build-then-append path and is undoable, redoable and replayable like any
+        other edit.  What makes it its own door is the bookkeeping: the line
+        records which violation it came from, so the answer to "why is this wall
+        3 mm now" points at a measured suggestion rather than at a hand edit.
+
+        The suggestion is *not* re-derived here.  Recomputing it would risk
+        applying a fix nobody read; instead the caller sends back the change it
+        showed the user, and `base_revision` lets the response say what arrived
+        in between (ADR-0008: the later write still wins).
+        """
+        settings = get_settings()
+        paths = _store(settings).get(record_id)
+
+        entries = intent.read_changes(paths.intent_file)
+        current = entries[-1]
+        template = load_template(_template_dir(settings, current.template_id))
+
+        changes = parameters.validate(template, request.changes)
+        revised = {**current.parameters, **changes}
+        conflict = _conflict(paths.intent_file, request.base_revision, current.sequence)
+
+        rfq_document = _store(settings).rfq(paths)
+        entry = intent.prepare_change(
+            paths.intent_file,
+            template_id=template.template_id,
+            template_version=template.version,
+            engine_version=current.engine_version,
+            parameters=revised,
+            changed=changes,
+            source=intent.SOURCE_DIRECT_EDIT,
+            dfm_fix={
+                "violation_id": request.violation_id,
+                # One suggestion recommends exactly one parameter (measured:
+                # the search varies one at a time), so naming it is unambiguous.
+                "parameter": next(iter(changes)),
+            },
         )
         derivation = _derive_entry(
             settings, paths, template, entry, material=rfq_document.material

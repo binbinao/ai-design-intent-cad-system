@@ -97,6 +97,10 @@ class ChangeEntry:
     reverts_sequence: int | None = None
     #: Only on `kind == "milestone"`: the name the user gave the option.
     milestone: str | None = None
+    #: Only when the line came from adopting a DFM fix suggestion (ADR-0007).
+    #: Which violation, and which parameter — enough to answer "why did this
+    #: change?" without re-running the check on an old revision.
+    dfm_fix: dict[str, str] | None = None
 
     @property
     def is_milestone(self) -> bool:
@@ -121,6 +125,7 @@ class ChangeEntry:
             "quality": self.quality,
             "reverts_sequence": self.reverts_sequence,
             "milestone_label": self.milestone,
+            "dfm_fix": self.dfm_fix,
         }
 
 
@@ -164,6 +169,7 @@ def prepare_change(
     kind: str = KIND_CHANGE,
     reverts_sequence: int | None = None,
     milestone: str | None = None,
+    dfm_fix: dict[str, str] | None = None,
 ) -> ChangeEntry:
     """Build the line that *would* be appended, without writing it.
 
@@ -184,6 +190,7 @@ def prepare_change(
         kind=kind,
         reverts_sequence=reverts_sequence,
         milestone=milestone,
+        dfm_fix=dict(dfm_fix) if dfm_fix else None,
     )
 
 
@@ -218,6 +225,7 @@ def append_change(
     kind: str = KIND_CHANGE,
     reverts_sequence: int | None = None,
     milestone: str | None = None,
+    dfm_fix: dict[str, str] | None = None,
 ) -> ChangeEntry:
     """Append one change line, creating the file if needed."""
     return append_entry(
@@ -234,6 +242,7 @@ def append_change(
             kind=kind,
             reverts_sequence=reverts_sequence,
             milestone=milestone,
+            dfm_fix=dfm_fix,
         ),
     )
 
@@ -408,6 +417,7 @@ def _entry_to_json(entry: ChangeEntry) -> dict[str, Any]:
         "quality": entry.quality,
         "reverts_sequence": entry.reverts_sequence,
         "milestone": entry.milestone,
+        "dfm_fix": entry.dfm_fix,
     }
 
 
@@ -429,6 +439,7 @@ def _entry_from_json(payload: dict[str, Any], number: int) -> ChangeEntry:
             kind=payload.get("kind") or KIND_CHANGE,
             reverts_sequence=payload.get("reverts_sequence"),
             milestone=payload.get("milestone"),
+            dfm_fix=payload.get("dfm_fix"),
         )
     except (KeyError, TypeError) as exc:
         raise DerivationFailure(

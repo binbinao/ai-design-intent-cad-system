@@ -22,6 +22,7 @@ import {
   ApiFailure,
   addMilestone,
   addUnmetRequirement,
+  adoptFix,
   changeParameters,
   createRecord,
   editCustomer,
@@ -35,6 +36,7 @@ import {
 } from "./api";
 import {
   activeHighlightMaterials,
+  fixSummary,
   geometryCheck,
   selectViolation,
   violationRows,
@@ -151,6 +153,7 @@ root.innerHTML = `
     <section class="panel dfm" aria-label="DFM 检查">
       <h2>DFM 检查</h2>
       <p id="dfm-summary" class="hint" aria-live="polite"></p>
+      <p id="dfm-fixes" class="hint dfm-fix-summary" aria-live="polite"></p>
       <p id="dfm-check" class="check-status"></p>
       <ul id="violations" class="violations"></ul>
     </section>
@@ -182,6 +185,7 @@ const overlayEl = must<HTMLDivElement>("#preview-overlay");
 const measurementsEl = must<HTMLDListElement>("#measurements");
 const violationsEl = must<HTMLUListElement>("#violations");
 const dfmSummaryEl = must<HTMLParagraphElement>("#dfm-summary");
+const dfmFixesEl = must<HTMLParagraphElement>("#dfm-fixes");
 const dfmCheckEl = must<HTMLParagraphElement>("#dfm-check");
 const changesEl = must<HTMLOListElement>("#changes");
 const logHintEl = must<HTMLParagraphElement>("#log-hint");
@@ -746,6 +750,15 @@ function renderViolations(current: Revision): void {
   dfmSummaryEl.textContent =
     `本设计有 ${current.violations.length} 处参数低于建议值,位置与改法见下。`;
 
+  // The fixes as a group: whether the advice is actionable at all.
+  const fixLine = fixSummary(
+    current.violations
+      .map((violation) => violation.suggestion)
+      .filter((suggestion): suggestion is NonNullable<typeof suggestion> => Boolean(suggestion)),
+  );
+  dfmFixesEl.textContent = fixLine ?? "";
+  dfmFixesEl.hidden = fixLine === null;
+
   // `violationRows` shadows nothing here, but naming the result `rows` would
   // collide with the panel's own row builder, so the two stay distinct.
   for (const row of violationRows(current.violations)) {
@@ -779,6 +792,41 @@ function violationItem(row: ViolationRow): HTMLLIElement {
 
   item.append(head, detail, where);
 
+  // The fix, and its measured cost, on one line beside the change.  This is the
+  // sentence ADR-0007 calls product value, so it is not folded into `detail`.
+  if (row.fix) {
+    const fix = document.createElement("div");
+    fix.className = "violation-fix";
+
+    if (row.fix.changeText) {
+      const change = document.createElement("span");
+      change.className = "fix-change";
+      change.textContent = row.fix.changeText;
+      fix.append(change);
+    }
+    if (row.fix.costText) {
+      const cost = document.createElement("span");
+      cost.className = "fix-cost";
+      cost.textContent = row.fix.costText;
+      fix.append(cost);
+    }
+
+    // No button when the template's own ranges could not clear the rule: a
+    // control that would do nothing teaches the user clicking is pointless.
+    if (row.fix.adoptable) {
+      const adopt = document.createElement("button");
+      adopt.type = "button";
+      adopt.className = "action fix-adopt";
+      adopt.textContent = "采纳这条改法";
+      adopt.addEventListener("click", () => {
+        void adoptThisFix(row.fix!);
+      });
+      fix.append(adopt);
+    }
+
+    item.append(fix);
+  }
+
   if (row.highlighted) {
     head.classList.add("locationable");
     head.title = "在模型上指出位置";
@@ -789,6 +837,51 @@ function violationItem(row: ViolationRow): HTMLLIElement {
   }
 
   return item;
+}
+
+/**
+ * Apply one suggestion, which is an ordinary change with a recorded origin.
+ *
+ * Serialised on the same queue as a parameter edit: the engine builds one
+ * revision at a time (ADR-0009), and an adoption racing a typed edit would let
+ * one of them be built from a state the other had already replaced.
+ */
+async function adoptThisFix(fix: NonNullable<ViolationRow["fix"]>): Promise<void> {
+  if (!latest) return;
+  if (!fix.adoptable || Object.keys(fix.changes).length === 0) return;
+
+  const recordId = latest.record_id;
+  const revision = latest.revision;
+  const run = queue.then(async () => {
+    // The rows on screen describe `revision`, so the preview says the next one
+    // is building rather than leaving the old model looking current.
+    setPreview(startLoading(preview, revision + 1));
+    try {
+      const updated = await adoptFix({
+        record_id: recordId,
+        base_revision: revision,
+        changes: fix.changes,
+        violation_id: fix.violationId,
+      });
+      latest = updated;
+      panel = applied(panel, updated);
+      present(updated);
+      if (updated.conflict) panel = acknowledgeConflict(panel);
+      await refreshHistory(updated.record_id);
+      await refreshRfq(updated.record_id);
+      renderAll();
+    } catch (error) {
+      // A refused adoption changed nothing on the server, so the panel stays on
+      // the revision it was showing and only the reason is new.
+      const failure =
+        error instanceof ApiFailure
+          ? error.failure
+          : { kind: "network", message: (error as Error).message };
+      setPreview(failed(preview, failure, revision + 1));
+    }
+  });
+  queue = run.catch(() => undefined);
+  await run;
 }
 
 /**
