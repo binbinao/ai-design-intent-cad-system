@@ -1,0 +1,32 @@
+format = "solidcraft-generator/2"
+id = "bracket"
+name = "汽车注塑支架 / Automotive Injection Bracket"
+license = "MIT"
+model = "bracket.sc"
+min_solidcraft = "0.56.0"
+
+[parameters]
+length         = { type = "decimal", min = 40,  max = 400, unit = "mm", default = 120 }
+width          = { type = "decimal", min = 20,  max = 250, unit = "mm", default = 60 }
+height         = { type = "decimal", min = 10,  max = 150, unit = "mm", default = 30 }
+wall_thickness = { type = "decimal", min = 1,   max = 6,   unit = "mm", default = 2.5 }
+draft_angle    = { type = "decimal", min = 0.5, max = 5,   unit = "deg", default = 1.5 }
+hole_diameter  = { type = "decimal", min = 2,   max = 20,  unit = "mm", default = 6 }
+hole_inset     = { type = "decimal", min = 5,   max = 60,  unit = "mm", default = 12 }
+
+[[template]]
+pattern = "BRK-{length}-{width}-{height}-W{wall_thickness}-D{draft_angle}"
+description = "Bracket {length}x{width}x{height} mm, wall {wall_thickness} mm"
+
+[rows."BRK-120-60-30-W2.5-D1.5"]
+source = "MVP 默认件,按 ADR-0022 由领域知识手搭"
+status = "needs_review"
+note = "未经真实件校准"
+
+[rows."BRK-200-80-40-W3-D1.5"]
+source = "加大尺寸变体"
+status = "needs_review"
+
+[rows."BRK-60-40-20-W2-D1"]
+source = "小型支架变体"
+status = "needs_review"
