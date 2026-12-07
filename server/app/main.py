@@ -31,12 +31,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app import dfm, intent, nlmap, parameters, record_tier
 from app import materials as materials_module
+from app.deliverable import build
 from app.deriver import derive, derive_entry, derive_parameters, material_for
 from app.errors import DerivationFailure, ErrorKind
 from app.materials import table as materials_table
@@ -984,6 +985,79 @@ def create_app() -> FastAPI:
             )
         return FileResponse(path, media_type="application/octet-stream", filename=path.name)
 
+    @app.get("/api/records/{record_id}/deliverable")
+    def deliverable(record_id: str, include_violations: bool = True):
+        """The artefact that leaves the organisation (ADR-0021).
+
+        A zip of the STEP file and a report the customer opens in a browser —
+        see `app.deliverable` for why that shape and not a PDF.
+
+        `include_violations` is ADR-0021's downgrade switch and defaults to *on*:
+        the ADR decided the design note should be there, and the switch exists
+        only for the case where a real customer refuses it.  Turning it off
+        removes the DFM detail and nothing else — the archive keeps the same
+        members in the same order, so a recipient who saw one deliverable
+        recognises the next.
+        """
+        settings = get_settings()
+        store = _store(settings)
+        paths = store.get(record_id)
+        entries = intent.read_changes(paths.intent_file)
+
+        # Nothing to ship is not the same as shipping nothing: a record whose
+        # geometry was never built has no deliverable, and saying "no" is the
+        # only honest answer (ADR-0014's rule about results that do not exist).
+        if _newest_built_sequence(paths, entries) is None:
+            raise DerivationFailure(
+                kind=ErrorKind.CORRUPT_RECORD,
+                message="这条记录还没有可交付的几何:从未建成过模型",
+            )
+
+        # The head, not the newest build: the deliverable is the design as it
+        # stands now.  A record-tier change (ADR-0011) left the geometry at an
+        # earlier revision, and `_settle_for_delivery` carries that build forward —
+        # so the archive ships files that exist while the report and the design
+        # note describe the current parameters.
+        entry = entries[-1]
+        template = load_template(_template_dir(settings, entry.template_id))
+        document = store.rfq(paths)
+
+        # A deliverable without a weight is incomplete (ADR-0018): the BOM would
+        # carry a null mass and the customer would quote off a number nobody
+        # supplied.  Refused here, with the input to fill named, rather than
+        # exported with a hole in it.
+        if document.material.density_g_cm3 is None:
+            raise DerivationFailure(
+                kind=ErrorKind.INVALID_PARAMETERS,
+                message=f"{document.material.grade} 的密度未填写,无法导出交付物。",
+                detail=(
+                    "交付物里的重量 = 体积 × 密度;密度未填时重量不可用,"
+                    "交付物就不完整(ADR-0018)。请先填写材料密度,再导出。"
+                ),
+                fields={
+                    "field": "material.density_g_cm3",
+                    "grade": document.material.grade,
+                },
+            )
+
+        derivation = _settle_for_delivery(
+            settings, paths, template, entry, entries, material=document.material
+        )
+
+        package = build(
+            derivation=derivation,
+            rfq=document,
+            template=template,
+            revision=entry.sequence,
+            include_violations=include_violations,
+        )
+        filename = f"{paths.record_id}-deliverable.zip"
+        return Response(
+            content=package.payload,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
     static_dir = Path(__file__).resolve().parents[2] / "web" / "dist"
     if static_dir.is_dir():
         app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="ui")
@@ -1142,6 +1216,69 @@ def _derive_head(
     document = _store(settings).rfq(paths)
     return _settle(
         settings, paths, template, entry, entries, material=document.material
+    )
+
+
+def _settle_for_delivery(
+    settings: Settings,
+    paths: RecordPaths,
+    template: Template,
+    entry: intent.ChangeEntry,
+    entries: list[intent.ChangeEntry],
+    *,
+    material: Material,
+) -> Any:
+    """The head as the deliverable reads it.
+
+    The archive ships the files that are already on disk, so this must not write
+    new ones: rewriting `design-NNNN.glb`/`.step` would break the immutable cache
+    the browser is given (ADR-0013), and the bytes a previewed page shows could
+    drift from the bytes a customer received.
+
+    Three cases:
+
+    * the head's own build is on disk and recorded its geometry-tier verdict —
+      read it (`record_tier.read`);
+    * the head is a record-tier change, so an earlier line owns the geometry —
+      carry it, exactly as the preview does (`record_tier.carried`);
+    * the head was built by a build that predates the recorded verdict.  Its wall
+      verdict is genuinely unknown, so it is derived once — the same
+      once-and-forever rebuild `_settle` documents, and the only honest
+      alternative to reporting "no violations" for a wall nobody measured.
+    """
+    owner = _newest_built_entry(paths, entries)
+    if owner is None:
+        raise DerivationFailure(
+            kind=ErrorKind.CORRUPT_RECORD,
+            message="这条记录还没有可交付的几何:从未建成过模型",
+        )
+
+    if owner.sequence == entry.sequence and record_tier.has_recorded_verdict(owner):
+        return record_tier.read(
+            entry=entry,
+            template=template,
+            material=material,
+            out_dir=paths.derived_dir,
+        )
+    if owner.sequence != entry.sequence and record_tier.has_recorded_verdict(owner):
+        return record_tier.carried(
+            entry=entry,
+            template=template,
+            owner=owner,
+            material=material,
+            out_dir=paths.derived_dir,
+        )
+
+    # A build with no recorded verdict: measure it, once, and let the caller see
+    # the numbers the files on disk actually contain.
+    document = _store(settings).rfq(paths)
+    return derive_entry(
+        entry=entry,
+        template_dir=template.directory,
+        material=material,
+        out_dir=paths.derived_dir,
+        settings=settings,
+        rfq=document,
     )
 
 

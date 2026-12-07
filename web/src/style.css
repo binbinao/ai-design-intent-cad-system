@@ -522,6 +522,15 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 }
 .action:hover:not(:disabled) { border-color: var(--accent); }
 .action:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* The deliverable (ADR-0021): one link, one switch, and a reason when it cannot
+   be sent. Kept visually plain next to the RFQ fields it sits under — it is the
+   last step of the panel, not a second call to action. */
+.deliverable { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.deliverable .action { align-self: flex-start; text-decoration: none; }
+.deliverable .action.disabled { opacity: 0.45; cursor: not-allowed; }
+.deliverable-switch { margin: 0; }
+.deliverable-switch .parameter-name { display: flex; align-items: center; gap: 6px; }
 .hint[data-tone="history"] { color: var(--warn); }
 
 .error { color: var(--error); font-size: 12px; margin: 10px 0 0; line-height: 1.5; }

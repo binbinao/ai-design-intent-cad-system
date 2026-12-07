@@ -31,9 +31,9 @@ For frontend iteration, run `npm run dev` in `web/` (port 5173, `/api` proxied t
 
 ```sh
 set -a; . ./.env; set +a
-.venv/bin/python -m pytest        # whole repo: 141 tests
-.venv/bin/python -m pytest server/tests   # just the derivation service (109 tests)
-cd web && npx vitest run          # panel state, log, history, DFM, RFQ view, family picker (80 tests)
+.venv/bin/python -m pytest        # whole repo: 250 tests
+.venv/bin/python -m pytest server/tests   # just the derivation service (218 tests)
+cd web && npx vitest run          # panel state, log, history, DFM, RFQ view, family picker, deliverable (159 tests)
 cd web && npx tsc --noEmit        # type check
 ```
 
@@ -220,3 +220,10 @@ Per-parameter measurements for both families are in
 | A wall violation never withholds the model (ADR-0007) | `test_dfm_wall_thickness.py`, `test_dfm_api.py` |
 | Geometry-tier check's latency is visible | `geometryCheck()` in `dfmPresentation.ts` |
 | `inspect.thickness`'s `min` semantics | `docs/research/thickness-min-semantics.md` |
+| The deliverable ships the STEP file, the BOM, the unmet requirements and the design note | `deliverable.py`, `test_deliverable_export.py` |
+| DFM detail is framed as 「设计说明」, never as 不合格 (ADR-0021) | `deliverable.DESIGN_NOTE_LEAD` / `DESIGN_NOTE_SCOPE`, `test_the_design_note_states_the_count_and_points_at_the_detail` |
+| 「是否随附违规明细」 switch, default on; off changes nothing else | `GET /deliverable?include_violations=false`, `deliverableExport.ts`, `test_switching_the_detail_off_removes_the_design_note_and_nothing_else` |
+| Deliverable wording is deterministic code, never an LLM call | `deliverable.py` constants, `test_the_wording_is_assembled_by_deterministic_code_not_a_model` |
+| No deliverable while the density is unfilled (ADR-0018) | `main.deliverable` refusal, `deliverableExport.canExport`, `test_export_is_refused_while_the_density_is_unfilled` |
+| The deliverable names the engine and template versions that built it | `deliverable._model_html`, `test_the_deliverable_names_the_engine_and_template_versions_that_made_it` |
+| Exporting never rebuilds or rewrites the geometry it ships | `main._settle_for_delivery` + `record_tier.read`, `test_exporting_does_not_rewrite_the_geometry_it_ships` |

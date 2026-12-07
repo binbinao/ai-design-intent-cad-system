@@ -64,6 +64,7 @@ __all__ = [
     "is_record_tier_only",
     "judge",
     "pending_note",
+    "read",
 ]
 
 
@@ -119,12 +120,62 @@ def carried(
     material: Material,
     out_dir,
 ) -> Derivation:
-    """The design state `entry` describes, with its geometry borrowed from `owner`.
+    """A record-tier change: the design it describes, geometry borrowed from `owner`.
 
     `owner` is the line whose build is still on disk; `material` is what that
     build should be weighed with (`deriver.material_for`: the RFQ's current
     material for the head, the recorded one for a past position).
     """
+    return _state(
+        entry=entry,
+        template=template,
+        owner=owner,
+        material=material,
+        out_dir=out_dir,
+        pending={"revision": owner.sequence, "note": pending_note(entry, owner)},
+    )
+
+
+def read(
+    *,
+    entry: intent.ChangeEntry,
+    template: Template,
+    material: Material,
+    out_dir,
+) -> Derivation:
+    """An already-built line, read without building and without touching the engine.
+
+    The counterpart of `carried` for a line whose own geometry is on disk: undo
+    nothing, borrow nothing, just report what that build measured.  Used by the
+    deliverable, which must ship the files it already has — re-deriving would
+    rewrite a `design-NNNN.glb` that the browser is told to cache immutably
+    (ADR-0013), so the bytes a customer received and the bytes a previewed page
+    shows could drift apart.
+
+    The caller must check `has_recorded_verdict` first: a line whose geometry-tier
+    verdict was never recorded cannot answer "is the wall thin", and reporting an
+    empty list would be the false negative ADR-0014 forbids.
+    """
+    return _state(
+        entry=entry,
+        template=template,
+        owner=entry,
+        material=material,
+        out_dir=out_dir,
+        pending=None,
+    )
+
+
+def _state(
+    *,
+    entry: intent.ChangeEntry,
+    template: Template,
+    owner: intent.ChangeEntry,
+    material: Material,
+    out_dir,
+    pending: dict[str, Any] | None,
+) -> Derivation:
+    """The derivation `entry` describes, with numbers from `owner`'s build."""
     volume = float(owner.quality.get("volume_mm3") or 0.0)
     recorded_envelope = tuple(
         float(value) for value in (owner.quality.get("envelope_mm") or (0.0, 0.0, 0.0))
@@ -142,6 +193,21 @@ def carried(
         ),
         *inherited,
     ]
+
+    extra: dict[str, Any] = {
+        "dfm": {
+            "thresholds": {
+                "min_wall_mm": dfm.MIN_WALL_MM,
+                "min_draft_deg": template.min_draft_deg,
+            },
+            # Where the geometry-tier verdicts in this list came from.  A
+            # client that wants to say "the wall was measured at revision N"
+            # does not have to infer it from the violation ids.
+            "measured_at": owner.sequence,
+        },
+    }
+    if pending is not None:
+        extra["pending_geometry"] = pending
 
     return Derivation(
         glb_path=out_dir / f"design-{owner.sequence:04d}.glb",
@@ -162,22 +228,7 @@ def carried(
         code=str(owner.quality.get("order_code") or ""),
         volume_mm3=volume,
         envelope_mm=envelope,  # type: ignore[arg-type]
-        extra={
-            "pending_geometry": {
-                "revision": owner.sequence,
-                "note": pending_note(entry, owner),
-            },
-            "dfm": {
-                "thresholds": {
-                    "min_wall_mm": dfm.MIN_WALL_MM,
-                    "min_draft_deg": template.min_draft_deg,
-                },
-                # Where the geometry-tier verdicts in this list came from.  A
-                # client that wants to say "the wall was measured at revision N"
-                # does not have to infer it from the violation ids.
-                "measured_at": owner.sequence,
-            },
-        },
+        extra=extra,
     )
 
 

@@ -42,6 +42,7 @@ import {
   type Revision,
 } from "./api";
 import { bomRows } from "./bomView";
+import { deliverableState, toggleViolations } from "./deliverableExport";
 import {
   activeHighlightMaterials,
   fixSummary,
@@ -200,6 +201,20 @@ root.innerHTML = `
           <span class="parameter-hint">记在 RFQ 上,不进意图记录</span>
         </label>
       </form>
+
+      <h3 class="subhead">交付物</h3>
+      <div class="deliverable">
+        <a id="deliverable-export" class="action" href="#" download>导出交付物(zip)</a>
+        <label class="parameter deliverable-switch">
+          <span class="parameter-name"
+            ><input id="deliverable-include" type="checkbox" checked /> <span
+              id="deliverable-switch-label"
+            ></span
+          ></span>
+          <span id="deliverable-note" class="parameter-hint" aria-live="polite"></span>
+        </label>
+        <p id="deliverable-blocked" class="error" role="alert" hidden></p>
+      </div>
     </section>
 
     <section class="panel templates" aria-label="部件族模板">
@@ -310,6 +325,11 @@ const unmetTitleEl = must<HTMLHeadingElement>("#unmet-title");
 const unmetSummaryLineEl = must<HTMLParagraphElement>("#unmet-summary-line");
 const unmetFamiliesEl = must<HTMLDivElement>("#unmet-families");
 const unmetExportEl = must<HTMLAnchorElement>("#unmet-export");
+const deliverableExportEl = must<HTMLAnchorElement>("#deliverable-export");
+const deliverableIncludeEl = must<HTMLInputElement>("#deliverable-include");
+const deliverableSwitchLabelEl = must<HTMLSpanElement>("#deliverable-switch-label");
+const deliverableNoteEl = must<HTMLSpanElement>("#deliverable-note");
+const deliverableBlockedEl = must<HTMLParagraphElement>("#deliverable-blocked");
 const nlFormEl = must<HTMLFormElement>("#nl-form");
 const nlStatusEl = must<HTMLParagraphElement>("#nl-status");
 const nlProposalEl = must<HTMLDivElement>("#nl-proposal");
@@ -344,6 +364,15 @@ let latest: Revision | null = null;
 let rfq: RfqReadModel | null = null;
 /** The built-in density table, fetched once; empty until then. */
 let materialTable: MaterialTable | null = null;
+/**
+ * ADR-0021's downgrade switch, in the browser's hands.
+ *
+ * Defaults to *on* because that is the ADR's decision: the design note is the
+ * normal deliverable, and the switch exists only for a customer who refuses it.
+ * Held here rather than read off the checkbox so the DOM is a view of the state
+ * and every other re-render cannot silently reset the user's choice.
+ */
+let includeDesignNote = true;
 /**
  * What the templates could not express, across every RFQ (ADR-0016).
  *
@@ -754,6 +783,7 @@ function renderRfq(): void {
 
   renderMaterial();
   renderDensityTable();
+  renderDeliverable();
 
   unmetEl.innerHTML = "";
   if (summary.unmetRequirements.length === 0) {
@@ -776,6 +806,55 @@ function renderRfq(): void {
     item.append(head, body);
     unmetEl.append(item);
   });
+}
+
+/**
+ * Render the deliverable control (ADR-0021).
+ *
+ * The switch's position is the user's, so it survives every other re-render; it
+ * is read from `includeDesignNote` rather than from the DOM, which keeps the
+ * checkbox a *view* of the state instead of a second place it lives. What the
+ * server owns — whether an export is possible at all — arrives as `canExport`,
+ * and a disabled control says why rather than being silently absent (ADR-0018:
+ * no weight, no complete deliverable).
+ */
+function renderDeliverable(): void {
+  if (!rfq) {
+    deliverableExportEl.removeAttribute("href");
+    deliverableExportEl.setAttribute("aria-disabled", "true");
+    deliverableNoteEl.textContent = "";
+    deliverableBlockedEl.hidden = true;
+    return;
+  }
+
+  const state = deliverableState({
+    rfqId: rfq.rfqId,
+    material: rfq.material,
+    includeViolations: includeDesignNote,
+  });
+  includeDesignNote = state.includeViolations;
+  deliverableIncludeEl.checked = includeDesignNote;
+
+  deliverableSwitchLabelEl.textContent = state.switchLabel;
+  deliverableNoteEl.textContent = state.note;
+  deliverableExportEl.setAttribute("href", state.href);
+  deliverableExportEl.setAttribute("download", `${rfq.rfqId}-deliverable.zip`);
+  deliverableExportEl.setAttribute("aria-disabled", state.canExport ? "false" : "true");
+  deliverableExportEl.classList.toggle("disabled", !state.canExport);
+  deliverableBlockedEl.hidden = state.blockedReason === null;
+  deliverableBlockedEl.textContent = state.blockedReason ?? "";
+}
+
+/** ADR-0021's downgrade switch: on unless the user turns it off. */
+function toggleDeliverableNote(): void {
+  if (!rfq) return;
+  const current = deliverableState({
+    rfqId: rfq.rfqId,
+    material: rfq.material,
+    includeViolations: includeDesignNote,
+  });
+  includeDesignNote = toggleViolations(current, rfq.rfqId).includeViolations;
+  renderDeliverable();
 }
 
 async function saveCustomer(): Promise<void> {
@@ -1947,6 +2026,16 @@ async function bootstrap(): Promise<void> {
     }
   }
   materialPendingEl.addEventListener("click", () => void saveMaterial({ pending: true }));
+
+  // The deliverable's two halves (ADR-0021): the switch decides *what is in* the
+  // archive, the link performs the export. A disabled link is not followed —
+  // the reason is printed beside it instead of a browser error page.
+  deliverableIncludeEl.addEventListener("change", () => toggleDeliverableNote());
+  deliverableExportEl.addEventListener("click", (event) => {
+    if (deliverableExportEl.getAttribute("aria-disabled") === "true") {
+      event.preventDefault();
+    }
+  });
 
   // The NL entry point: submit asks what the sentence means, which writes nothing.
   // Confirmation is a second, explicit click (`confirmMapping`) — the ticket's
