@@ -642,12 +642,18 @@ async function requestMapping(): Promise<void> {
       try {
         const kept = await recordRefusal(recordId, sentence);
         nl = recorded(nl, { revision: kept.revision, reasonCode: "unmappable" });
+        rfq = fromServer(kept);
+        // The refusal *is* a line in the record, so the log panel has to show
+        // it: it is the evidence that the sentence was kept, and a panel that
+        // stayed at the old count would make the promise look empty.
+        await refreshHistory(recordId);
         await refreshUnmetReport();
+        renderRfq();
+        renderHistory();
       } catch (error) {
         nl = recordFailure(nl, failureMessage(error));
       }
       renderNl();
-      renderRfq();
     }
   });
   queue = run.catch(() => undefined);

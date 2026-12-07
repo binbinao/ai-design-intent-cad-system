@@ -29,13 +29,10 @@ across RFQs and exportable as CSV.
 
 from __future__ import annotations
 
-import json
-
 import pytest
-from fastapi.testclient import TestClient
-
 from app import nlmap
 from app.settings import Settings
+from fastapi.testclient import TestClient
 
 
 @pytest.fixture
@@ -200,6 +197,29 @@ def test_the_same_refused_sentence_twice_records_two_unmet_requirements(client, 
     # The design is still the template's own state: two refusals changed nothing.
     design = client.get(f"/api/records/{record_id}").json()
     assert design["envelope_mm"] == pytest.approx([120.0, 60.0, 30.0], abs=0.01)
+
+
+def test_a_refusal_does_not_count_as_a_change_in_the_rfq_line(client):
+    """「N 条变更」 must not grow when a refusal changes nothing (ADR-0016).
+
+    The refusal is in the log and is countable — but as a refusal, reported on
+    its own field, so the RFQ's summary never overstates what the design did.
+    """
+    record_id = _create(client)
+    client.post(
+        f"/api/records/{record_id}/parameters",
+        json={"changes": {"length": "200 mm"}},
+    )
+    before = client.get(f"/api/rfqs/{record_id}").json()["intent_record"]
+    assert before["change_count"] == 2
+    assert before["rejection_count"] == 0
+
+    body = _record(client, record_id, "这里要加个卡扣").json()
+
+    assert body["intent_record"]["change_count"] == 2
+    assert body["intent_record"]["rejection_count"] == 1
+    # The revision still moves: the line exists, so replays and history address it.
+    assert body["intent_record"]["latest_revision"] == 3
 
 
 # -- a refusal is not a change: it is not undoable --------------------------

@@ -1274,6 +1274,12 @@ def _rfq_payload(paths: RecordPaths, document: Rfq) -> dict[str, Any]:
     """
     entry = intent.replay(paths.intent_file)
     changes = intent.read_changes(paths.intent_file)
+    # `change_count` counts the lines that moved something, because the panel
+    # reads it as 「N 条变更」.  A refusal is a line in the log and explicitly not a
+    # change (ADR-0016), so counting it here would overstate what the design went
+    # through — the refusals are reported separately, and in full.
+    applied_changes = [line for line in changes if line.is_change]
+    refusals = [line for line in changes if line.is_rejection]
     # The head may be a line that was never built (ADR-0011's record tier), so the
     # preview URL has to name the newest geometry that actually exists.  Naming
     # `glb_for(head)` would hand the browser a file nobody wrote.
@@ -1291,8 +1297,12 @@ def _rfq_payload(paths: RecordPaths, document: Rfq) -> dict[str, Any]:
         "unmet_requirements_title": "本次未能满足的需求",
         "intent_record": {
             "id": document.intent_record.id,
-            "change_count": len(changes),
+            "change_count": len(applied_changes),
             "latest_revision": entry.sequence,
+            # Refusals are in the record and counted, but never as 变更 — the
+            # panel would otherwise say the design took N steps when N-1 of them
+            # changed nothing (ADR-0016).
+            "rejection_count": len(refusals),
         },
         "design": {
             "read_url": f"/api/records/{paths.record_id}",
@@ -1375,9 +1385,11 @@ def _history_pairs(
 ) -> list[tuple[intent.ChangeEntry, intent.ChangeEntry | None, str]]:
     """Each entry with the line before it, so the panel can show mass on both sides.
 
-    `kind_hint` is "change" / "milestone" / "revert" — the last one marking an
-    undo or redo so the panel can say *why* a line exists, which is different
-    from deciding how to label its channel.
+    `kind_hint` is "change" / "milestone" / "revert" / "rejection" — the last two
+    marking an undo, a redo or a refusal so the panel can say *why* a line exists,
+    which is different from deciding how to label its channel.  A refusal is
+    listed like any other line (it is in the log, and countable), but it is never
+    a change: nothing about the design moved, so nothing above may imply it did.
     """
     pairs: list[tuple[intent.ChangeEntry, intent.ChangeEntry | None, str]] = []
     for index, entry in enumerate(entries):

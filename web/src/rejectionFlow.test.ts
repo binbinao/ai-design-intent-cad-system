@@ -23,6 +23,7 @@ import {
   recordFailure,
   recorded,
   refusalNote,
+  typing,
   type PreviewPayload,
   type PreviewWire,
 } from "./nlMapping";
@@ -120,12 +121,18 @@ describe("a refusal is recorded, and the panel says so", () => {
   });
 
   it("editing the sentence forgets that the last one was recorded", () => {
-    const state = recorded(previewed(emptyNl(), fromPreview(wire())), {
+    const kept = recorded(previewed(emptyNl(), fromPreview(wire())), {
       revision: 2,
       reasonCode: "unmappable",
     });
+    expect(kept.recordedAsUnmet).toEqual({ revision: 2, reasonCode: "unmappable" });
 
-    expect(state.recordedAsUnmet).not.toBeNull();
+    // A new question is a new question: the previous sentence's recording is a
+    // fact about *it*, and carrying the flag over would claim this one was kept.
+    const retyped = typing(kept, "把壁厚改成 3mm");
+
+    expect(retyped.recordedAsUnmet).toBeNull();
+    expect(retyped.preview).toBeNull();
   });
 });
 
