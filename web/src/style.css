@@ -570,3 +570,25 @@ header.bar .sub { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
   color: var(--warn);
 }
 #nl-status[data-tone="refused"] { color: var(--warn); }
+
+/* -- the template-gap report (ADR-0016) -------------------------------- */
+
+.unmet-families {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.unmet-family {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.unmet-family-head {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+/* A refusal line reads as a record, not as a change: dimmer, and it never
+   suggests a value moved. */
+.change[data-rejection="true"] .change-body { color: var(--muted); }
+.change[data-rejection="true"] .change-meta { font-style: normal; }

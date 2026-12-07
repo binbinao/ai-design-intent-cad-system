@@ -31,7 +31,9 @@ import {
   fetchMaterials,
   fetchRfq,
   fetchTemplates,
+  fetchUnmetSummary,
   previewMapping,
+  recordRefusal,
   redo as redoRecord,
   replayTo,
   setMaterial,
@@ -74,6 +76,9 @@ import {
   mapping as beginMapping,
   previewed,
   previewFailed,
+  recordFailure,
+  recorded,
+  refusalNote,
   typing,
   type NlPanel,
 } from "./nlMapping";
@@ -115,6 +120,12 @@ import {
   type GeometryAge,
 } from "./recordTierView";
 import { fromServer, summarise, type RfqReadModel } from "./rfqView";
+import {
+  emptySummary,
+  fromSummary,
+  summaryLine,
+  type UnmetSummary,
+} from "./unmetSummary";
 import { createViewer, type Viewer } from "./viewer";
 
 const root = document.querySelector<HTMLDivElement>("#app");
@@ -180,7 +191,7 @@ root.innerHTML = `
         </table>
       </details>
 
-      <h3 class="subhead">未满足需求</h3>
+      <h3 class="subhead" id="unmet-title">本次未能满足的需求</h3>
       <ul id="unmet-requirements" class="violations"></ul>
       <form id="unmet-form" class="parameter-form">
         <label class="parameter">
@@ -256,6 +267,17 @@ root.innerHTML = `
       <p id="log-hint" class="hint"></p>
       <ol id="changes" class="changes"></ol>
     </section>
+
+    <section class="panel unmet-report" aria-label="未满足需求汇总">
+      <div class="log-head">
+        <h2>模板缺口</h2>
+        <a id="unmet-export" class="action" href="/api/unmet-requirements?format=csv" download>
+          导出 CSV
+        </a>
+      </div>
+      <p id="unmet-summary-line" class="hint" aria-live="polite"></p>
+      <div id="unmet-families" class="unmet-families"></div>
+    </section>
   </main>
 `;
 
@@ -284,6 +306,10 @@ const customerFormEl = must<HTMLFormElement>("#customer-form");
 const rfqErrorEl = must<HTMLParagraphElement>("#rfq-error");
 const unmetEl = must<HTMLUListElement>("#unmet-requirements");
 const unmetFormEl = must<HTMLFormElement>("#unmet-form");
+const unmetTitleEl = must<HTMLHeadingElement>("#unmet-title");
+const unmetSummaryLineEl = must<HTMLParagraphElement>("#unmet-summary-line");
+const unmetFamiliesEl = must<HTMLDivElement>("#unmet-families");
+const unmetExportEl = must<HTMLAnchorElement>("#unmet-export");
 const nlFormEl = must<HTMLFormElement>("#nl-form");
 const nlStatusEl = must<HTMLParagraphElement>("#nl-status");
 const nlProposalEl = must<HTMLDivElement>("#nl-proposal");
@@ -319,6 +345,14 @@ let rfq: RfqReadModel | null = null;
 /** The built-in density table, fetched once; empty until then. */
 let materialTable: MaterialTable | null = null;
 /**
+ * What the templates could not express, across every RFQ (ADR-0016).
+ *
+ * Read on its own rather than folded into the RFQ panel: it is a product-level
+ * report (「两个部件族各自缺什么特征」), so it must not change when a different
+ * RFQ is open — and a failed read must not take the RFQ panel down with it.
+ */
+let unmetReport: UnmetSummary = emptySummary();
+/**
  * The families the server offered at boot.
  *
  * Cached so the picker can re-render its active state immediately on a switch
@@ -353,6 +387,7 @@ function renderAll(): void {
   renderConflict();
   renderNl();
   renderHistory();
+  renderUnmetReport();
 }
 
 /**
@@ -408,9 +443,18 @@ function renderNl(): void {
     return;
   }
 
+/**
+ * A refusal is an answer, not a fault (ADR-0016).
+ *
+ * Three things stay visibly distinct: the proposal (a thing to confirm), the
+ * refusal (a thing that was kept, with the template's own list of what *can* be
+ * changed), and a transport/mapper failure (an error, in red).  Nothing here
+ * composes design copy — every string is the user's own words or the server's
+ * schema-derived text (ADR-0019).
+ */
   if (preview.outcome === "rejected" && preview.rejection) {
-    nlStatusEl.textContent = preview.rejection.message;
-    nlProposalEl.append(rejectionBlock(preview.rejection));
+    nlStatusEl.textContent = refusalNote(nl) || preview.rejection.message;
+    nlProposalEl.append(rejectionBlock(preview.rejection, nl.recordedAsUnmet !== null));
     return;
   }
 
@@ -493,13 +537,15 @@ function proposalRow(change: { name: string; label: string; text: string }): HTM
 }
 
 /**
- * A refusal: what happened, and what this template can change instead.
+ * The refusal block: what happened, and what this template can change instead.
  *
  * The parameter list comes from the schema, not from the model, which is the
- * whole reason a refusal can be trusted as a guide (ADR-0019).
+ * whole reason a refusal can be trusted as a guide (ADR-0019).  Its heading is
+ * the field's own neutral wording, so a refusal never reads as a reprimand.
  */
 function rejectionBlock(
   rejection: { detail: string; sentence: string; parameters: { label: string; meaning: string; range: string; current: string }[] },
+  kept: boolean,
 ): HTMLElement {
   const wrap = document.createElement("div");
   wrap.className = "nl-rejection";
@@ -508,6 +554,16 @@ function rejectionBlock(
   head.className = "nl-refusal-head";
   head.textContent = `「${rejection.sentence}」没有改动任何参数。`;
   wrap.append(head);
+
+  const field = document.createElement("p");
+  field.className = "hint";
+  // The neutral wording ADR-0016 requires.  It names the RFQ's shortfall, not
+  // the user's mistake — this sentence is delivered to a customer.  And it is
+  // only claimed once the server has actually kept it.
+  field.textContent = kept
+    ? "这句话已作为「本次未能满足的需求」留在 RFQ 上。"
+    : "这句话会作为「本次未能满足的需求」留在 RFQ 上。";
+  wrap.append(field);
 
   if (rejection.detail) {
     const detail = document.createElement("p");
@@ -568,17 +624,37 @@ async function requestMapping(): Promise<void> {
   nl = beginMapping(typing(nl, sentence));
   renderNl();
 
+  const recordId = latest.record_id;
   const run = queue.then(async () => {
     try {
-      nl = previewed(nl, fromPreview(await previewMapping(latest!.record_id, sentence)));
+      nl = previewed(nl, fromPreview(await previewMapping(recordId, sentence)));
     } catch (error) {
-      const failure =
-        error instanceof ApiFailure
-          ? error.failure
-          : { kind: "network", message: (error as Error).message };
-      nl = previewFailed(nl, failure.message);
+      nl = previewFailed(nl, failureMessage(error));
+      renderNl();
+      return;
     }
     renderNl();
+    // Submitting the sentence *is* the act of asking, so a refusal is recorded
+    // without a second confirmation (ADR-0016).  It is still a separate call —
+    // interpretation writes nothing (ADR-0019) — and the refusal stays on screen
+    // either way, so a failed recording costs the user nothing.
+    if (nl.status === "refused") {
+      try {
+        const kept = await recordRefusal(recordId, sentence);
+        nl = recorded(nl, { revision: kept.revision, reasonCode: "unmappable" });
+        rfq = fromServer(kept);
+        // The refusal *is* a line in the record, so the log panel has to show
+        // it: it is the evidence that the sentence was kept, and a panel that
+        // stayed at the old count would make the promise look empty.
+        await refreshHistory(recordId);
+        await refreshUnmetReport();
+        renderRfq();
+        renderHistory();
+      } catch (error) {
+        nl = recordFailure(nl, failureMessage(error));
+      }
+      renderNl();
+    }
   });
   queue = run.catch(() => undefined);
   await run;
@@ -614,7 +690,7 @@ async function confirmMapping(): Promise<void> {
       const failure =
         error instanceof ApiFailure
           ? error.failure
-          : { kind: "network", message: (error as Error).message };
+          : { kind: "network", message: failureMessage(error) };
       // The proposal stays on screen: the user may want to drop the change that
       // was refused instead of retyping the whole sentence.
       nl = confirmFailed(nl, failure.message);
@@ -623,6 +699,20 @@ async function confirmMapping(): Promise<void> {
   });
   queue = run.catch(() => undefined);
   await run;
+}
+
+/**
+ * The one place a failure object becomes the sentence a user reads.
+ *
+ * `ApiFailure` already carries the server's own copy; anything else (a dropped
+ * connection, a parse error) has no message worth showing, so it is described in
+ * this side's words — never an empty string, which would look like a silent
+ * failure.
+ */
+function failureMessage(error: unknown): string {
+  if (error instanceof ApiFailure) return error.failure.message;
+  const message = error instanceof Error ? error.message : "";
+  return message || "请求没有完成;检查服务端是否在运行。";
 }
 
 function setPreview(next: PreviewState): void {
@@ -652,6 +742,8 @@ function renderRfq(): void {
 
   const summary = summarise(rfq);
   rfqDesignEl.textContent = `${summary.heading} · ${summary.designLine}`;
+  // The heading is the server's wording (ADR-0016), not a second spelling here.
+  unmetTitleEl.textContent = summary.unmetRequirementsTitle;
 
   const nameInput = customerFormEl.elements.namedItem("name") as HTMLInputElement | null;
   const contactInput = customerFormEl.elements.namedItem("contact") as HTMLInputElement | null;
@@ -677,7 +769,10 @@ function renderRfq(): void {
     const head = document.createElement("strong");
     head.textContent = entry.text;
     const body = document.createElement("span");
+    // The reason is the copy the system gave when it refused; `source` says the
+    // sentence came from the NL channel rather than being typed here by hand.
     body.textContent = entry.reason || "未说明原因";
+    if (entry.source === "nl") item.dataset.source = "nl";
     item.append(head, body);
     unmetEl.append(item);
   });
@@ -720,14 +815,12 @@ async function addUnmet(): Promise<void> {
     rfq = fromServer(await addUnmetRequirement(rfq.rfqId, { text }));
     unmetFormEl.reset();
     renderRfq();
-    // The design did not change, so the change log is deliberately not reloaded.
+    // The design did not change, so the change log is deliberately not reloaded —
+    // but the cross-RFQ report did grow, and it is what the evidence is for.
+    await refreshUnmetReport();
   } catch (error) {
-    const failure =
-      error instanceof ApiFailure
-        ? error.failure
-        : { kind: "network", message: (error as Error).message };
     rfqErrorEl.hidden = false;
-    rfqErrorEl.textContent = failure.message;
+    rfqErrorEl.textContent = failureMessage(error);
   }
 }
 
@@ -1124,6 +1217,63 @@ async function refreshHistory(recordId: string): Promise<void> {
 }
 
 /**
+ * Read the cross-RFQ unmet-requirement report (ADR-0016).
+ *
+ * Deliberately allowed to fail without touching the RFQ panel: the report is a
+ * product-level view, and losing it must not cost the user the design they were
+ * working on.
+ */
+async function refreshUnmetReport(): Promise<void> {
+  try {
+    unmetReport = fromSummary(await fetchUnmetSummary());
+  } catch {
+    // Keep whatever was read last: a stale gap list is more useful than none.
+    return;
+  }
+  renderUnmetReport();
+}
+
+/**
+ * The template-gap report: what each family was asked for and could not express.
+ *
+ * This is the field's second purpose (ADR-0016): 「两个部件族各自缺什么特征」 is
+ * what template work should be prioritised from, and that question can only be
+ * answered across RFQs.  Grouping is exact — a phrase with a count, not a
+ * clustering — because merging near matches here would be the fuzzy matching
+ * the refusal path exists to avoid.
+ */
+function renderUnmetReport(): void {
+  unmetSummaryLineEl.textContent = summaryLine(unmetReport);
+  unmetExportEl.href = unmetReport.csvHref;
+  unmetFamiliesEl.innerHTML = "";
+
+  for (const family of unmetReport.families) {
+    const block = document.createElement("div");
+    block.className = "unmet-family";
+
+    const head = document.createElement("p");
+    head.className = "unmet-family-head";
+    head.textContent = `${family.templateId} · ${family.count} 条`;
+    block.append(head);
+
+    const list = document.createElement("ul");
+    list.className = "violations";
+    for (const phrase of family.phrases) {
+      const item = document.createElement("li");
+      item.className = "violation";
+      const text = document.createElement("strong");
+      text.textContent = phrase.text;
+      const count = document.createElement("span");
+      count.textContent = `被问过 ${phrase.count} 次`;
+      item.append(text, count);
+      list.append(item);
+    }
+    block.append(list);
+    unmetFamiliesEl.append(block);
+  }
+}
+
+/**
  * The history panel: every line of the record, where it came from, what it cost,
  * and a way back to any position.
  *
@@ -1177,6 +1327,13 @@ function renderHistory(): void {
     body.className = "change-body";
     if (row.isMilestone) {
       body.textContent = `方案分界:${row.label ?? "(未命名)"}`;
+    } else if (row.isRejection) {
+      // The sentence and the reason, not "no change": a refusal is a fact worth
+      // reading, and 「(模板默认值)」 would say the opposite (ADR-0016).
+      body.textContent = row.sentence
+        ? `「${row.sentence}」没能对应到可改的参数,未改动任何值。`
+        : "没能对应到可改的参数,未改动任何值。";
+      item.dataset.rejection = "true";
     } else {
       const edits = Object.entries(row.changed)
         .map(([key, value]) => `${key} → ${value}`)
@@ -1189,7 +1346,7 @@ function renderHistory(): void {
 
     const meta = document.createElement("div");
     meta.className = "change-meta";
-    meta.textContent = massSentence(row.massBefore, row.massAfter, row.isMilestone);
+    meta.textContent = massSentence(row.massBefore, row.massAfter, row.isMilestone || row.isRejection);
     if (row.isMilestone) meta.classList.add("no-change");
 
     const jump = document.createElement("button");
@@ -1816,6 +1973,9 @@ async function bootstrap(): Promise<void> {
     renderDensityTable();
     families = templates;
     renderTemplates(families);
+    // The gap report is a product-level read: engine-free, and independent of
+    // whichever family happens to open first.
+    await refreshUnmetReport();
     // Open the first family so the page is usable on load, but leave both
     // offered: the picker is not a modal choice.
     const first = families[0];

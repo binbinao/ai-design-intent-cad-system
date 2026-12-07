@@ -61,6 +61,21 @@ export type PreviewPayload = {
 
 export type NlStatus = "idle" | "mapping" | "ready" | "refused" | "confirming";
 
+/**
+ * What the server said when it kept a refused sentence (ADR-0016).
+ *
+ * A refusal has two halves, and they are different promises: "we understood you
+ * and cannot do it" is an answer the user reads, "your words are now part of
+ * this RFQ" is a fact about the record.  The panel may only claim the second
+ * once the recording call has returned, which is why it is its own field rather
+ * than a flag on the preview.
+ */
+export type RecordedRefusal = {
+  /** The line the refusal was appended as, so the history can be pointed at. */
+  revision: number;
+  reasonCode: string;
+};
+
 /** The preview as the server sends it: snake_case, and more than the panel needs. */
 export type BriefWire = ParameterBrief & {
   type: string;
@@ -135,6 +150,8 @@ export type NlPanel = {
   kept: Record<string, boolean>;
   /** The revision the preview was computed against (ADR-0008). */
   baseRevision: number | null;
+  /** Set once a refusal has been written into the RFQ and the log. */
+  recordedAsUnmet: RecordedRefusal | null;
   error: string | null;
 };
 
@@ -145,6 +162,7 @@ export function emptyNl(): NlPanel {
     preview: null,
     kept: {},
     baseRevision: null,
+    recordedAsUnmet: null,
     error: null,
   };
 }
@@ -157,7 +175,16 @@ export function typing(current: NlPanel, sentence: string): NlPanel {
     return { ...current, sentence };
   }
   if (sentence === current.sentence) return current;
-  return { ...current, sentence, preview: null, kept: {}, status: "idle", error: null };
+  return {
+    ...current,
+    sentence,
+    preview: null,
+    kept: {},
+    status: "idle",
+    // A new sentence is a new question; the last one's recording is its own fact.
+    recordedAsUnmet: null,
+    error: null,
+  };
 }
 
 export function mapping(current: NlPanel): NlPanel {
@@ -182,8 +209,46 @@ export function previewed(current: NlPanel, payload: PreviewPayload): NlPanel {
     preview: payload,
     kept,
     baseRevision: payload.base_revision,
+    // A fresh preview has not been recorded yet, whatever the last one was.
+    recordedAsUnmet: null,
     error: null,
   };
+}
+
+/**
+ * The server kept the refused sentence: it is now an unmet requirement (ADR-0016).
+ *
+ * Nothing is confirmable here and nothing needs to be — the sentence changed no
+ * parameter.  What changes is only what the panel may say: "this is part of the
+ * RFQ now" instead of "this is what I could not do".
+ */
+export function recorded(
+  current: NlPanel,
+  entry: RecordedRefusal,
+): NlPanel {
+  if (current.status !== "refused") return current;
+  return { ...current, recordedAsUnmet: entry, error: null };
+}
+
+/** The recording call failed: the refusal stays on screen, with the reason. */
+export function recordFailure(current: NlPanel, message: string): NlPanel {
+  return { ...current, recordedAsUnmet: null, error: message };
+}
+
+/**
+ * The note under a refusal.
+ *
+ * Two sentences, and which one appears is the difference between "your request
+ * did not go through" and "we are keeping it".  Wording is neutral by design
+ * (ADR-0016): 「本次未能满足的需求」 describes what this RFQ could not do, not what
+ * the user did wrong.
+ */
+export function refusalNote(current: NlPanel): string {
+  if (current.status !== "refused") return "";
+  if (current.recordedAsUnmet) {
+    return "这句话已记为本次未能满足的需求,会出现在 RFQ 里,并作为一条拒绝记录留在意图记录中。";
+  }
+  return "这句话没有改动任何参数:它没能对应到当前模板的可改参数。";
 }
 
 /** The preview request itself could not be made (transport, mapper unconfigured). */
@@ -260,6 +325,7 @@ export function dismissed(current: NlPanel): NlPanel {
     preview: null,
     kept: {},
     status: "idle",
+    recordedAsUnmet: null,
     error: null,
     baseRevision: null,
   };
