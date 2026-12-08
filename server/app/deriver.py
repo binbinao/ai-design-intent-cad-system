@@ -27,8 +27,10 @@ What it deliberately does *not* do:
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -315,14 +317,28 @@ def derive_parameters(
         # browser can point at the same patch the list row names.  The preview
         # GLB is exported with the paint on.
         violations, painted = _paint_highlights(engine, violations)
-        _export(engine, glb_path, "glb")
 
-        # STEP is the production output and must not carry the preview's
-        # decoration: painting a face changes the exported file's bytes even
-        # though the geometry is untouched.  Un-painting (measured on 0.56.0)
-        # returns the export to exactly the clean design's bytes.
-        _unpaint(engine, painted)
-        _export(engine, step_path, "step")
+        # Both exports go to a staging directory inside `derived/` (the engine may
+        # only write inside its allowed paths) and are moved into place only once
+        # *both* exist.  A STEP failure used to leave the already-written GLB
+        # behind, and the next settlement adopted that orphan as "the newest
+        # build" — geometry the record never appended a line for.
+        staging = Path(tempfile.mkdtemp(prefix=f".build-{stamp}-", dir=out_dir))
+        try:
+            staged_glb = staging / glb_path.name
+            staged_step = staging / step_path.name
+            _export(engine, staged_glb, "glb")
+
+            # STEP is the production output and must not carry the preview's
+            # decoration: painting a face changes the exported file's bytes even
+            # though the geometry is untouched.  Un-painting (measured on 0.56.0)
+            # returns the export to exactly the clean design's bytes.
+            _unpaint(engine, painted)
+            _export(engine, staged_step, "step")
+
+            _commit_build(staged_glb, glb_path, staged_step, step_path)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
 
     envelope = _envelope_from(inserted, measured)
     mass_g = mass_of(volume, material.density_g_cm3)
@@ -391,6 +407,27 @@ def _export(engine: EngineSession, path: Path, fmt: str) -> None:
             kind=ErrorKind.EXPORT_FAILED,
             message=f"引擎声称导出了 {fmt.upper()},但文件不存在或为空:{path}",
         )
+
+
+def _commit_build(
+    staged_glb: Path, glb_path: Path, staged_step: Path, step_path: Path
+) -> None:
+    """Move a finished build into place, GLB last.
+
+    Both files are already complete in the staging directory, so the only failure
+    left is a rename — and a rename is atomic within one filesystem.  The order
+    matters: a GLB is what the preview serves, so it must never be visible for a
+    revision whose STEP is not.  On any failure the staging directory is removed
+    by the caller and the record's previous build is untouched.
+    """
+    os.replace(staged_step, step_path)
+    try:
+        os.replace(staged_glb, glb_path)
+    except OSError:
+        # Leave no half-build behind: the record has no line for this revision,
+        # so a STEP with no GLB is debris rather than a build.
+        step_path.unlink(missing_ok=True)
+        raise
 
 
 def _paint_highlights(

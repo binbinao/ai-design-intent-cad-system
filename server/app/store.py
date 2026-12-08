@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, replace
@@ -130,16 +131,22 @@ class RecordStore:
 
         Deliberately touches only `rfq.json`: a commercial edit is not a design
         change, so it must not append to — or rewrite — the change log.
+
+        The read-merge-write runs under the record's write lock.  Two container
+        edits that arrive together (a customer note and an unmet requirement are
+        the common pair) would otherwise both read the file and the later write
+        would silently discard the earlier field.
         """
-        current = self.rfq(paths)
-        merged = Customer(
-            name=current.customer.name if name is None else name,
-            contact=current.customer.contact if contact is None else contact,
-            note=current.customer.note if note is None else note,
-        )
-        updated = replace(current, customer=merged)
-        _write_rfq(paths, updated)
-        return updated
+        with intent.record_lock(paths.intent_file):
+            current = self.rfq(paths)
+            merged = Customer(
+                name=current.customer.name if name is None else name,
+                contact=current.customer.contact if contact is None else contact,
+                note=current.customer.note if note is None else note,
+            )
+            updated = replace(current, customer=merged)
+            _write_rfq(paths, updated)
+            return updated
 
     def update_material(self, paths: RecordPaths, material: Material) -> Rfq:
         """Replace the RFQ's material, touching only `rfq.json`.
@@ -150,10 +157,11 @@ class RecordStore:
         writes (ADR-0018/0023), which is what keeps an older line's mass
         reproducible after the material moves on.
         """
-        current = self.rfq(paths)
-        updated = replace(current, material=material)
-        _write_rfq(paths, updated)
-        return updated
+        with intent.record_lock(paths.intent_file):
+            current = self.rfq(paths)
+            updated = replace(current, material=material)
+            _write_rfq(paths, updated)
+            return updated
 
     def add_unmet_requirement(
         self,
@@ -174,24 +182,28 @@ class RecordStore:
         two data points about how much that feature is wanted, and deciding that
         the second one "is the same" would silently throw away a request — which
         is the failure ADR-0016 exists to prevent.
+
+        Appended under the record's write lock, so two sentences (or a sentence
+        and a customer edit) arriving together cannot lose one another.
         """
-        current = self.rfq(paths)
-        updated = replace(
-            current,
-            unmet_requirements=current.unmet_requirements
-            + (
-                UnmetRequirement(
-                    text=text,
-                    reason=reason,
-                    recorded_at=rfq_doc.now(),
-                    reason_code=reason_code,
-                    source=source,
-                    template_id=template_id,
+        with intent.record_lock(paths.intent_file):
+            current = self.rfq(paths)
+            updated = replace(
+                current,
+                unmet_requirements=current.unmet_requirements
+                + (
+                    UnmetRequirement(
+                        text=text,
+                        reason=reason,
+                        recorded_at=rfq_doc.now(),
+                        reason_code=reason_code,
+                        source=source,
+                        template_id=template_id,
+                    ),
                 ),
-            ),
-        )
-        _write_rfq(paths, updated)
-        return updated
+            )
+            _write_rfq(paths, updated)
+            return updated
 
     def attach_intent_record(self, paths: RecordPaths, record_id: str) -> Rfq:
         """Point the container at `record_id` — allowed only if it already does.
@@ -254,11 +266,28 @@ class RecordStore:
 
 
 def _write_rfq(paths: RecordPaths, document: Rfq) -> None:
+    """Write the container as strict JSON, atomically.
+
+    Two properties matter here.  `allow_nan=False` is the last line of defence
+    behind the density check (P1-4): `Infinity` and `NaN` are Python's own
+    extension, not JSON, and a file containing one cannot be read by the
+    contract's other consumers.  And the write goes to a sibling temp file which
+    then replaces the target, so a reader (or a crash) never sees a half-written
+    container.
+    """
     paths.directory.mkdir(parents=True, exist_ok=True)
-    paths.meta_file.write_text(
-        json.dumps(document.as_dict(), indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    try:
+        text = json.dumps(document.as_dict(), indent=2, ensure_ascii=False, allow_nan=False)
+    except ValueError as exc:
+        raise DerivationFailure(
+            kind=ErrorKind.INVALID_PARAMETERS,
+            message="RFQ 里有一个不是有限数的数值,无法写成合法 JSON",
+            detail=str(exc),
+            fields={"file": str(paths.meta_file)},
+        ) from exc
+    staged = paths.meta_file.with_suffix(".json.tmp")
+    staged.write_text(text, encoding="utf-8")
+    os.replace(staged, paths.meta_file)
 
 
 def _now_nonce() -> str:

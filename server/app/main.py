@@ -25,6 +25,7 @@ And the history rules, which are what ticket #5 adds:
 from __future__ import annotations
 
 import csv
+import functools
 import io
 from dataclasses import replace
 from pathlib import Path
@@ -102,6 +103,37 @@ _SOURCE_LABELS = {
 _CHANNEL_ALIASES = {"natural_language": intent.SOURCE_NL}
 
 _ENGINE_CHECKED: dict[str, str] = {}
+
+
+def _exclusive_write(handler: Callable[..., Any]) -> Callable[..., Any]:
+    """Serialise one record's write path: read → prepare → derive → append.
+
+    A line's `sequence` is computed from the lines already in the file and the
+    line is appended only after its geometry exists, so two writers that
+    interleave both read the same file and both claim the same number.  ADR-0008
+    treats "two channels editing almost at once" as a normal case, and ADR-0009
+    already limits the engine to one design, so one lock per record is the shape
+    the system assumes rather than a new constraint.
+
+    The lock is taken on the record the request names, so two RFQs stay
+    independent.  Re-entrant, so the helpers below may take it again if they ever
+    need to be called directly.
+    """
+
+    @functools.wraps(handler)
+    def guarded(*args: Any, **kwargs: Any) -> Any:
+        # `record_id` on the design routes, `rfq_id` on the commercial one: the
+        # two documents share one directory, so they share one lock.
+        record_id = kwargs.get("record_id") or kwargs.get("rfq_id")
+        if not isinstance(record_id, str) and args and isinstance(args[0], str):
+            record_id = args[0]
+        if not isinstance(record_id, str):
+            return handler(*args, **kwargs)
+        paths = _store(get_settings()).get(record_id)
+        with intent.record_lock(paths.intent_file):
+            return handler(*args, **kwargs)
+
+    return guarded
 
 
 def get_settings() -> Settings:
@@ -286,6 +318,7 @@ def create_app() -> FastAPI:
         return _rfq_payload(paths, store.rfq(paths))
 
     @app.patch("/api/rfqs/{rfq_id}/customer")
+    @_exclusive_write
     def edit_customer(rfq_id: str, request: CustomerPatchRequest) -> dict[str, Any]:
         settings = get_settings()
         store = _store(settings)
@@ -296,6 +329,7 @@ def create_app() -> FastAPI:
         return _rfq_payload(paths, store.rfq(paths))
 
     @app.post("/api/rfqs/{rfq_id}/intent-record")
+    @_exclusive_write
     def attach_intent_record(
         rfq_id: str, request: AttachIntentRecordRequest
     ) -> dict[str, Any]:
@@ -319,8 +353,9 @@ def create_app() -> FastAPI:
         }
 
     @app.put("/api/rfqs/{rfq_id}/material")
+    @_exclusive_write
     def set_material(rfq_id: str, request: MaterialRequest) -> dict[str, Any]:
-        """Record the material this RFQ quotes, and re-derive the BOM.
+        """Record the material this RFQ quotes, and re-weigh the BOM.
 
         Two rules meet here.  ADR-0018: the grade is free text, the density comes
         from the built-in table, and a grade the table does not know is refused
@@ -329,10 +364,13 @@ def create_app() -> FastAPI:
         appends nothing to the change log.  Swapping the material is not a change
         of *design*.
 
-        The existing GLBs are already on disk, but their BOM lives in the
-        payload, not in the file, so the answer is derived afresh with the new
-        material: the weight a user reads must be the weight of the material the
-        RFQ now quotes.
+        Nothing is built and nothing is exported.  The volume and envelope are
+        facts about geometry that did not move, so they come from the build that
+        exists; only the mass is recomputed (`volume × density`).  Deriving here
+        used to write `design-{head}.glb`, and when the head was a record-tier
+        change — a line that has no build of its own — that named a build the
+        record never made, giving one revision two different volumes and a
+        deliverable whose report disagreed with its STEP (P0-2).
         """
         settings = get_settings()
         store = _store(settings)
@@ -349,12 +387,26 @@ def create_app() -> FastAPI:
             material = materials_module.unconfirmed_material(request.grade)
         else:
             material = materials_module.resolve_material(request.grade, density)
-        store.update_material(paths, material)
 
         entries = intent.read_changes(paths.intent_file)
         current = entries[-1]
         template = load_template(_template_dir(settings, current.template_id))
-        derivation = _derive_entry(settings, paths, template, current, material=material)
+        owner = _newest_built_entry(paths, entries, up_to=current.sequence)
+        if owner is None:
+            raise DerivationFailure(
+                kind=ErrorKind.CORRUPT_RECORD,
+                message="这条记录还没有可重新计重的几何:从未建成过模型",
+            )
+
+        store.update_material(paths, material)
+
+        derivation = _weighed_with(
+            current=current,
+            owner=owner,
+            template=template,
+            material=material,
+            out_dir=paths.derived_dir,
+        )
         payload = _record_payload(
             paths, derivation, template, current.sequence, entries=entries
         )
@@ -364,6 +416,7 @@ def create_app() -> FastAPI:
         return payload
 
     @app.post("/api/rfqs/{rfq_id}/unmet-requirements", status_code=201)
+    @_exclusive_write
     def record_unmet_requirement(
         rfq_id: str, request: UnmetRequirementRequest
     ) -> dict[str, Any]:
@@ -444,6 +497,7 @@ def create_app() -> FastAPI:
         )
 
     @app.post("/api/records/{record_id}/parameters")
+    @_exclusive_write
     def change_parameters(record_id: str, request: ParameterChangeRequest) -> dict[str, Any]:
         settings = get_settings()
         paths = _store(settings).get(record_id)
@@ -519,6 +573,7 @@ def create_app() -> FastAPI:
         return payload
 
     @app.post("/api/records/{record_id}/dfm-fixes/adopt")
+    @_exclusive_write
     def adopt_fix(record_id: str, request: AdoptFixRequest) -> dict[str, Any]:
         """Apply one suggestion, as one line of history (ADR-0007).
 
@@ -617,6 +672,7 @@ def create_app() -> FastAPI:
         return payload
 
     @app.post("/api/records/{record_id}/nl/apply")
+    @_exclusive_write
     def apply_mapping(record_id: str, request: NlApplyRequest) -> dict[str, Any]:
         """Confirm a mapping: build it, then append it as one `nl` line.
 
@@ -673,6 +729,7 @@ def create_app() -> FastAPI:
         return payload
 
     @app.post("/api/records/{record_id}/nl/reject")
+    @_exclusive_write
     def record_rejection(record_id: str, request: NlRejectRequest) -> dict[str, Any]:
         """Keep a sentence the template cannot express, as data (ADR-0016).
 
@@ -811,6 +868,7 @@ def create_app() -> FastAPI:
         )
 
     @app.post("/api/records/{record_id}/undo")
+    @_exclusive_write
     def undo(record_id: str) -> dict[str, Any]:
         settings = get_settings()
         paths = _store(settings).get(record_id)
@@ -850,6 +908,7 @@ def create_app() -> FastAPI:
         return payload
 
     @app.post("/api/records/{record_id}/redo")
+    @_exclusive_write
     def redo(record_id: str) -> dict[str, Any]:
         settings = get_settings()
         paths = _store(settings).get(record_id)
@@ -889,6 +948,7 @@ def create_app() -> FastAPI:
         return payload
 
     @app.post("/api/records/{record_id}/milestones")
+    @_exclusive_write
     def add_milestone(record_id: str, request: MilestoneRequest) -> dict[str, Any]:
         settings = get_settings()
         paths = _store(settings).get(record_id)
@@ -905,9 +965,12 @@ def create_app() -> FastAPI:
         current = entries[-1]
         template = load_template(_template_dir(settings, current.template_id))
 
-        # Deriving the marker line is not busywork: it is the same state, so it
-        # proves the marker changed nothing, and it fills in the quality the panel
-        # shows beside the marker.
+        # A marker changes nothing, so it must not produce geometry either: the
+        # same state is already measured, and building it again would mint a
+        # `design-{marker}.glb` for a revision the design never moved through —
+        # exactly the phantom-build failure P0-2/P0-4 share.  `_settle` carries
+        # the existing build and fills in the quality the panel shows beside the
+        # marker.
         entry = intent.prepare_change(
             paths.intent_file,
             template_id=current.template_id,
@@ -920,7 +983,14 @@ def create_app() -> FastAPI:
             kind=intent.KIND_MILESTONE,
             milestone=label,
         )
-        derivation = _derive_entry(settings, paths, template, entry)
+        derivation = _settle(
+            settings,
+            paths,
+            template,
+            entry,
+            [*entries, entry],
+            material=_store(settings).rfq(paths).material,
+        )
         entry = _with_quality(entry, derivation)
         intent.append_entry(paths.intent_file, entry)
 
@@ -1174,29 +1244,65 @@ def _settle(
     The choice is the whole of ADR-0011 made operational.  A change whose entire
     effect is judged from parameters (`record_tier.is_record_tier_only`) gets its
     answer without the engine — that is what makes the violation appear in the
-    same round trip as the edit.  Everything else still builds, exactly as before.
+    same round trip as the edit.  A line that changed nothing at all (a milestone
+    marker, a refusal) does too: it describes the same design, so rebuilding it
+    would both cost an engine run and mint `design-{that line}.glb` for a revision
+    the design never moved through.  Everything else still builds.
 
     "Carry" is only allowed when the geometry it borrows is *known*: that line's
-    build has to be on disk and it has to have recorded the geometry-tier
-    verdict.  A record written before that field existed therefore rebuilds once
-    and then takes the fast path forever after — the alternative would be
-    reporting "no violations" for a wall nobody measured (ADR-0014).
+    build has to be on disk (both files) and it has to have recorded the
+    geometry-tier verdict.  A record written before that field existed therefore
+    rebuilds once and then takes the fast path forever after — the alternative
+    would be reporting "no violations" for a wall nobody measured (ADR-0014).
+
+    The owner is taken from the lines up to and including `entry`, so replaying an
+    earlier position can never resolve to geometry built afterwards (P0-1).
     """
-    if not record_tier.is_record_tier_only(entry.changed):
+    if not _needs_its_own_build(entry):
+        owner = _newest_built_entry(paths, entries, up_to=entry.sequence)
+        if owner is not None and record_tier.has_recorded_verdict(owner):
+            document = _store(settings).rfq(paths)
+            material = material or document.material
+            if entry.changed:
+                # A record-tier change moved a parameter the record can judge, so
+                # it was answered without a build and its numbers are the older
+                # build's — labelled as such.
+                return record_tier.carried(
+                    entry=entry,
+                    template=template,
+                    owner=owner,
+                    material=material,
+                    out_dir=paths.derived_dir,
+                )
+            # A line that changed nothing describes the design that is already on
+            # disk; nothing is stale, so nothing is claimed to be.
+            return record_tier.unchanged(
+                entry=entry,
+                template=template,
+                owner=owner,
+                material=material,
+                out_dir=paths.derived_dir,
+            )
         return _derive_entry(settings, paths, template, entry, material=material)
 
-    owner = _newest_built_entry(paths, entries)
-    if owner is not None and record_tier.has_recorded_verdict(owner):
-        document = _store(settings).rfq(paths)
-        return record_tier.carried(
-            entry=entry,
-            template=template,
-            owner=owner,
-            material=material or document.material,
-            out_dir=paths.derived_dir,
-        )
-
     return _derive_entry(settings, paths, template, entry, material=material)
+
+
+def _needs_its_own_build(entry: intent.ChangeEntry) -> bool:
+    """Whether this line's design has to exist as geometry of its own.
+
+    Two kinds do not: a record-tier change (ADR-0011 judged it from parameters)
+    and a line that changed nothing at all — a milestone marker, or a refusal,
+    which copies the current quality because the design did not move.  Everything
+    else is a change whose numbers only a build can supply.
+
+    Getting this wrong is not cosmetic: treating a marker or a refusal as "needs a
+    build" writes `design-{marker}.glb` for a revision the user never changed, and
+    then that phantom build becomes the newest geometry.
+    """
+    if not entry.is_change or not entry.changed:
+        return False
+    return not record_tier.is_record_tier_only(entry.changed)
 
 
 def _derive_head(
@@ -1209,13 +1315,81 @@ def _derive_head(
     """Read the head the same way it was written: carry if it was carried.
 
     Reading an already-settled line must not build, or the fast path would only
-    last until the next page load.  `_settle` makes that decision on the change
-    set, so the head is handed through it with the material this RFQ quotes —
-    which for the head is the RFQ's own material (ADR-0024).
+    last until the next page load.  Three cases, in order:
+
+    * the head's own build is on disk and recorded its verdict — read it
+      (`record_tier.read`), which starts no engine and touches no file;
+    * the head is a record-tier change, so an earlier line owns the geometry —
+      carry it, exactly as writing that line did;
+    * the head's verdict is unknown (a record written before it was stored), so
+      `_settle` rebuilds it exactly once.
     """
     document = _store(settings).rfq(paths)
+    if _build_is_complete(paths, entry) and record_tier.has_recorded_verdict(entry):
+        return record_tier.read(
+            entry=entry,
+            template=template,
+            material=document.material,
+            out_dir=paths.derived_dir,
+        )
     return _settle(
         settings, paths, template, entry, entries, material=document.material
+    )
+
+
+def _weighed_with(
+    *,
+    current: intent.ChangeEntry,
+    owner: intent.ChangeEntry,
+    template: Template,
+    material: Material,
+    out_dir: Path,
+) -> Any:
+    """The head's design, weighed with `material` and built by nobody.
+
+    A material switch changes no dimension (ADR-0024), so the answer is the
+    geometry that already exists and a mass recomputed from it.  Which helper is
+    used says only one thing: whether the head's numbers are that build's own.
+    Three cases, and only the middle one is "pending":
+
+    * the head owns its build — read it, nothing is pending;
+    * the head changed nothing (a marker, a refusal) — the design of this
+      revision *is* the earlier build, so nothing is pending either;
+    * the head is a record-tier change — its numbers are the older build's and
+      the payload says so.
+
+    Neither path exports anything (P0-2).
+    """
+    if owner.sequence == current.sequence:
+        # The head owns its own build: same geometry, same revision, only the
+        # weight moves.  Nothing is pending, so the payload does not claim the
+        # model is older than the numbers beside it.
+        return record_tier.read(
+            entry=current,
+            template=template,
+            material=material,
+            out_dir=out_dir,
+        )
+    if not current.changed:
+        # A marker or a refusal: it moved no parameter, so the geometry on disk
+        # is this revision's design and calling it stale would be false.
+        return record_tier.unchanged(
+            entry=current,
+            template=template,
+            owner=owner,
+            material=material,
+            out_dir=out_dir,
+        )
+    return record_tier.reweigh(
+        entry=current,
+        template=template,
+        owner=owner,
+        material=material,
+        out_dir=out_dir,
+        note=(
+            "材料变更不影响几何:重量按同一份几何的体积重新计算,"
+            f"模型仍是第 {owner.sequence} 版的那一份。"
+        ),
     )
 
 
@@ -1238,7 +1412,9 @@ def _settle_for_delivery(
     Three cases:
 
     * the head's own build is on disk and recorded its geometry-tier verdict —
-      read it (`record_tier.read`);
+      read it (`record_tier.read`), after checking the STEP it will ship is
+      really there: a missing file is a corrupt record, not a `FileNotFoundError`
+      out of `zipfile` (P1-3);
     * the head is a record-tier change, so an earlier line owns the geometry —
       carry it, exactly as the preview does (`record_tier.carried`);
     * the head was built by a build that predates the recorded verdict.  Its wall
@@ -1246,7 +1422,7 @@ def _settle_for_delivery(
       once-and-forever rebuild `_settle` documents, and the only honest
       alternative to reporting "no violations" for a wall nobody measured.
     """
-    owner = _newest_built_entry(paths, entries)
+    owner = _newest_built_entry(paths, entries, up_to=entry.sequence)
     if owner is None:
         raise DerivationFailure(
             kind=ErrorKind.CORRUPT_RECORD,
@@ -1254,14 +1430,27 @@ def _settle_for_delivery(
         )
 
     if owner.sequence == entry.sequence and record_tier.has_recorded_verdict(owner):
+        _require_shippable(paths, entry)
         return record_tier.read(
             entry=entry,
             template=template,
             material=material,
             out_dir=paths.derived_dir,
         )
-    if owner.sequence != entry.sequence and record_tier.has_recorded_verdict(owner):
-        return record_tier.carried(
+    if record_tier.has_recorded_verdict(owner):
+        _require_shippable(paths, owner)
+        if entry.changed:
+            return record_tier.carried(
+                entry=entry,
+                template=template,
+                owner=owner,
+                material=material,
+                out_dir=paths.derived_dir,
+            )
+        # A marker or a refusal at the head: the design being delivered *is* the
+        # earlier build, so the report must not say the geometry is behind the
+        # parameters — nothing moved.
+        return record_tier.unchanged(
             entry=entry,
             template=template,
             owner=owner,
@@ -1282,19 +1471,90 @@ def _settle_for_delivery(
     )
 
 
-def _newest_built_entry(
-    paths: RecordPaths, entries: list[intent.ChangeEntry]
-) -> intent.ChangeEntry | None:
-    """The newest line whose geometry is on disk, or None when nothing was built.
+def _require_shippable(paths: RecordPaths, entry: intent.ChangeEntry) -> None:
+    """The deliverable is about to zip this build's STEP; refuse if it is gone."""
+    step_path = paths.step_for(entry.sequence)
+    if not step_path.is_file():
+        raise DerivationFailure(
+            kind=ErrorKind.CORRUPT_RECORD,
+            message=f"第 {entry.sequence} 版的 STEP 不在磁盘上,无法交付",
+            detail=(
+                "这条记录说有几何,但随附文件缺失;交付一份没有 STEP 的归档,"
+                "或者补写一个数字,都是在假装结果存在(ADR-0014)。"
+            ),
+            fields={"sequence": str(entry.sequence), "missing": str(step_path.name)},
+        )
 
-    Read from the derived folder rather than from the lines, because whether a
-    line's geometry exists is a fact about files, not about metadata — and a chain
-    of carried lines has to resolve to the one real build at its end.
+
+def _build_files(paths: RecordPaths, sequence: int) -> tuple[Path, Path]:
+    return paths.glb_for(sequence), paths.step_for(sequence)
+
+
+def _build_is_complete(paths: RecordPaths, entry: intent.ChangeEntry) -> bool:
+    """Whether this line has a *finished* build on disk (both files, non-empty).
+
+    A GLB on its own is not a build: the exports are staged and only moved into
+    place as a pair, and an older failure mode could leave one behind.  Treating
+    a lone GLB as a build is what let an orphan be adopted as "the newest
+    geometry" (P0-4).
+    """
+    glb_path, step_path = _build_files(paths, entry.sequence)
+    return (
+        glb_path.is_file()
+        and step_path.is_file()
+        and glb_path.stat().st_size > 0
+        and step_path.stat().st_size > 0
+    )
+
+
+def _owns_its_build(paths: RecordPaths, entry: intent.ChangeEntry) -> bool:
+    """Whether this line's own build is what its numbers came from.
+
+    Two facts have to agree, and together they are the explicit ownership record
+    the review asked for:
+
+    * the line says it measured its own numbers — a carried or refused line names
+      an earlier revision in `measured_at`, so it owns nothing;
+    * the pair of files exists on disk, so the claim is checkable rather than
+      taken on faith.
+    """
+    if dfm.QUALITY_MEASURED_AT in entry.quality:
+        return False
+    return _build_is_complete(paths, entry)
+
+
+def _newest_built_entry(
+    paths: RecordPaths, entries: list[intent.ChangeEntry], *, up_to: int | None = None
+) -> intent.ChangeEntry | None:
+    """The newest line at or before `up_to` whose own build is on disk.
+
+    "Newest" is bounded by the question being answered: replaying position 2 must
+    resolve to a build that existed at position 2, never to one made later
+    (P0-1).  For the write path the bound is the line being written; for a read it
+    is the head.
+
+    Ownership is decided by the line's own facts — `measured_at` plus both files
+    being present — not by scanning `derived/` for the largest filename number.
+    That distinction is the shared root cause of P0-1/P0-2/P0-4.
     """
     for item in reversed(entries):
-        if paths.glb_for(item.sequence).is_file():
+        if up_to is not None and item.sequence > up_to:
+            continue
+        if _owns_its_build(paths, item):
             return item
     return None
+
+
+def _newest_built_sequence(
+    paths: RecordPaths, entries: list[intent.ChangeEntry], *, up_to: int | None = None
+) -> int | None:
+    """The newest revision at or before `up_to` whose build exists, or None.
+
+    A *build* means both the preview GLB and the production STEP: the export path
+    serves either, and a revision that only produced one is a failed build.
+    """
+    owner = _newest_built_entry(paths, entries, up_to=up_to)
+    return None if owner is None else owner.sequence
 
 
 def _with_quality(entry: intent.ChangeEntry, derivation: Any) -> intent.ChangeEntry:
@@ -1417,10 +1677,11 @@ def _rfq_payload(paths: RecordPaths, document: Rfq) -> dict[str, Any]:
     # through — the refusals are reported separately, and in full.
     applied_changes = [line for line in changes if line.is_change]
     refusals = [line for line in changes if line.is_rejection]
-    # The head may be a line that was never built (ADR-0011's record tier), so the
-    # preview URL has to name the newest geometry that actually exists.  Naming
-    # `glb_for(head)` would hand the browser a file nobody wrote.
-    built = _newest_built_sequence(paths, changes) or entry.sequence
+    # The head may be a line that was never built (ADR-0011's record tier, or a
+    # marker that changed nothing), so the preview URL has to name the newest
+    # geometry that actually exists — bounded by the head, so it can never name a
+    # build from a line later than the one being shown.
+    built = _newest_built_sequence(paths, changes, up_to=entry.sequence) or entry.sequence
     return {
         "rfq_id": paths.record_id,
         "created_at": document.created_at,
@@ -1452,21 +1713,6 @@ def _rfq_payload(paths: RecordPaths, document: Rfq) -> dict[str, Any]:
             "parameters": entry.parameters,
         },
     }
-
-
-def _newest_built_sequence(
-    paths: RecordPaths, entries: list[intent.ChangeEntry]
-) -> int | None:
-    """The newest revision whose GLB is on disk, or None when nothing has been built.
-
-    Read from the derived folder rather than from the lines, because a line's
-    `quality` does not have to say whether its geometry was built — the file
-    either exists or it does not.
-    """
-    for entry in reversed(entries):
-        if paths.glb_for(entry.sequence).is_file():
-            return entry.sequence
-    return None
 
 
 def _record_payload(

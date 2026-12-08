@@ -54,6 +54,7 @@ from typing import Any
 from app import dfm, intent
 from app import parameters as parameters_module
 from app.deriver import Bom, Derivation
+from app.errors import DerivationFailure, ErrorKind
 from app.mass import mass_g
 from app.rfq import Material
 from app.template import Template
@@ -65,6 +66,8 @@ __all__ = [
     "judge",
     "pending_note",
     "read",
+    "reweigh",
+    "unchanged",
 ]
 
 
@@ -150,7 +153,8 @@ def read(
     deliverable, which must ship the files it already has — re-deriving would
     rewrite a `design-NNNN.glb` that the browser is told to cache immutably
     (ADR-0013), so the bytes a customer received and the bytes a previewed page
-    shows could drift apart.
+    shows could drift apart.  The record read uses it for the same reason: a page
+    load is not an excuse to run the engine.
 
     The caller must check `has_recorded_verdict` first: a line whose geometry-tier
     verdict was never recorded cannot answer "is the wall thin", and reporting an
@@ -166,6 +170,60 @@ def read(
     )
 
 
+def unchanged(
+    *,
+    entry: intent.ChangeEntry,
+    template: Template,
+    owner: intent.ChangeEntry,
+    material: Material,
+    out_dir,
+) -> Derivation:
+    """A line that changed nothing (a marker, a refused sentence): `owner`'s design.
+
+    Different from `carried` in the one sentence that matters.  A record-tier
+    change moved a parameter, so its numbers are older than the values beside
+    them and the line has to say so; a marker moved nothing, so there is no gap —
+    the design of this revision *is* `owner`'s build, and telling the user the
+    model is stale would be false.
+    """
+    return _state(
+        entry=entry,
+        template=template,
+        owner=owner,
+        material=material,
+        out_dir=out_dir,
+        pending=None,
+    )
+
+
+def reweigh(
+    *,
+    entry: intent.ChangeEntry,
+    template: Template,
+    owner: intent.ChangeEntry,
+    material: Material,
+    out_dir,
+    note: str,
+) -> Derivation:
+    """The same geometry, weighed with a different material — no build, no files.
+
+    This is the material-change answer (ADR-0024: swapping material is not a
+    design change).  The volume and envelope are facts about geometry that did not
+    move, so they come from the build that exists, and only the mass is recomputed
+    (`volume × density`).  Nothing is exported: the revision's `design-NNNN.*`
+    files belong to the build, and writing a new one here is how a revision ended
+    up with two different volumes.
+    """
+    return _state(
+        entry=entry,
+        template=template,
+        owner=owner,
+        material=material,
+        out_dir=out_dir,
+        pending={"revision": owner.sequence, "note": note},
+    )
+
+
 def _state(
     *,
     entry: intent.ChangeEntry,
@@ -175,7 +233,23 @@ def _state(
     out_dir,
     pending: dict[str, Any] | None,
 ) -> Derivation:
-    """The derivation `entry` describes, with numbers from `owner`'s build."""
+    """The derivation `entry` describes, with numbers from `owner`'s build.
+
+    `owner.sequence <= entry.sequence` is an invariant, not a preference: a line
+    may only borrow geometry that existed when it was written.  Handing in a later
+    owner is how replaying position 2 used to return the model built at position
+    3 — three fields each describing a different design, with nothing failing.
+    """
+    if owner.sequence > entry.sequence:
+        raise DerivationFailure(
+            kind=ErrorKind.CORRUPT_RECORD,
+            message=(
+                f"意图记录第 {entry.sequence} 行不能借用第 {owner.sequence} 行的几何:"
+                "晚于它的构建在写下这一行时尚不存在"
+            ),
+            detail="几何归属必须由记录行自己决定,不能拿更晚的构建顶替(ADR-0013/0015)。",
+            fields={"sequence": str(entry.sequence), "owner_sequence": str(owner.sequence)},
+        )
     volume = float(owner.quality.get("volume_mm3") or 0.0)
     recorded_envelope = tuple(
         float(value) for value in (owner.quality.get("envelope_mm") or (0.0, 0.0, 0.0))

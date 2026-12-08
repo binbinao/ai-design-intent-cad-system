@@ -27,6 +27,7 @@ as an item to close with real RFQs, and this table is the shape that item fills.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from app.errors import DerivationFailure, ErrorKind
@@ -163,10 +164,15 @@ def resolve_material(grade: str, supplied_density: float | None) -> Material:
         )
 
     if supplied_density is not None:
-        if not (supplied_density > 0) or supplied_density != supplied_density:
+        # `math.isfinite` is the one that matters for a *supplied* density: a
+        # caller can send `Infinity` through JSON, `inf > 0` is true, and the
+        # value used to reach `rfq.json` as the non-standard `Infinity` token
+        # (P1-4).  `NaN` is already rejected by the comparison, but naming both
+        # rules in one place is cheaper than remembering which does what.
+        if not math.isfinite(supplied_density) or not (supplied_density > 0):
             raise DerivationFailure(
                 kind=ErrorKind.INVALID_PARAMETERS,
-                message=f"密度必须是正数,收到 {supplied_density!r}",
+                message=f"密度必须是有限正数,收到 {supplied_density!r}",
                 detail="密度单位是 g/cm³,常见热塑性塑料在 0.9–2.2 之间。",
                 fields={"field": "material.density_g_cm3", "grade": cleaned},
             )

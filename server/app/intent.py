@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,6 +50,39 @@ from typing import Any, Iterator
 from app.errors import DerivationFailure, ErrorKind
 
 SCHEMA_VERSION = 2
+
+# -- one writer per record (P0-3) -------------------------------------------
+#
+# A line's `sequence` is derived by counting the lines already in the file, and
+# the line itself is written later, after its geometry exists.  Without a lock
+# two writers can both read "1 line so far" and both claim sequence 2 — which the
+# log cannot represent and `_applied_changes` silently collapses (its dict is
+# keyed on `sequence`), so undo/redo and replay go wrong without an error.
+#
+# ADR-0008 makes "two channels edit almost at once" a normal case and ADR-0009
+# allows the engine to hold only one design, so serialising per record is not a
+# compromise: it is the shape the system already assumes.  One lock per record,
+# not one global lock, so two RFQs stay independent.
+_LOCKS: dict[str, threading.RLock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def record_lock(path: Path) -> threading.RLock:
+    """The mutex for one record's write path, created on first use.
+
+    Held across `read_changes → prepare_change → derive → append_entry`, because
+    splitting it would let the sequence be read and the line be written against
+    different versions of the file.  Re-entrant so `append_entry` can take it
+    itself and protect callers that do not hold it (a script, a test, a repair).
+    """
+    key = str(Path(path).resolve())
+    with _LOCKS_GUARD:
+        lock = _LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LOCKS[key] = lock
+        return lock
+
 
 # -- source channels (ADR-0008: two editing channels, one record) -----------
 
@@ -237,15 +271,35 @@ def append_entry(path: Path, entry: ChangeEntry) -> ChangeEntry:
     The write is a single `O_APPEND` write of one newline-terminated line, so a
     concurrent reader never sees a half line.  Nothing else in the file is
     touched, which is what makes the prefix-immutability property hold.
+
+    The line's `sequence` is re-checked against the file just before writing, and
+    a mismatch is refused rather than written.  A duplicate sequence is the one
+    corruption this format cannot survive — `_applied_changes` keys on it, so a
+    collision makes a change vanish from the undo stack and silently takes both
+    lines out on undo — and it used to be produced purely by two writers reading
+    the same file (P0-3).  Refusing makes that a loud failure instead of a quiet
+    one; with the record lock held it should never be reachable.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(_entry_to_json(entry), ensure_ascii=False, sort_keys=False) + "\n"
 
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-    try:
-        os.write(fd, line.encode("utf-8"))
-    finally:
-        os.close(fd)
+    with record_lock(path):
+        expected = _next_sequence(path)
+        if entry.sequence != expected:
+            raise DerivationFailure(
+                kind=ErrorKind.CONFLICT,
+                message=(
+                    f"意图记录已经写到第 {expected - 1} 行,这一行却声称自己是"
+                    f"第 {entry.sequence} 行:同一版本号不能出现两次"
+                ),
+                detail="编号由记录自身的行数决定;重复编号会让撤销与回放悄悄错位。",
+                fields={"sequence": str(entry.sequence), "expected": str(expected)},
+            )
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
     return entry
 
 
@@ -266,26 +320,34 @@ def append_change(
     nl_request: dict[str, str] | None = None,
     rejection: dict[str, Any] | None = None,
 ) -> ChangeEntry:
-    """Append one change line, creating the file if needed."""
-    return append_entry(
-        path,
-        prepare_change(
+    """Append one change line, creating the file if needed.
+
+    The number is read and the line is written under the record's own lock, so
+    two callers that arrive together get 2 and 3 rather than 2 and 2 (P0-3).
+    A caller that already holds the lock — the HTTP write path, which has to keep
+    the *derivation* inside it too — pays nothing for this: the lock is
+    re-entrant.
+    """
+    with record_lock(path):
+        return append_entry(
             path,
-            template_id=template_id,
-            template_version=template_version,
-            engine_version=engine_version,
-            parameters=parameters,
-            changed=changed,
-            source=source,
-            quality=quality,
-            kind=kind,
-            reverts_sequence=reverts_sequence,
-            milestone=milestone,
-            dfm_fix=dfm_fix,
-            nl_request=nl_request,
-            rejection=rejection,
-        ),
-    )
+            prepare_change(
+                path,
+                template_id=template_id,
+                template_version=template_version,
+                engine_version=engine_version,
+                parameters=parameters,
+                changed=changed,
+                source=source,
+                quality=quality,
+                kind=kind,
+                reverts_sequence=reverts_sequence,
+                milestone=milestone,
+                dfm_fix=dfm_fix,
+                nl_request=nl_request,
+                rejection=rejection,
+            ),
+        )
 
 
 def read_changes(path: Path) -> list[ChangeEntry]:
