@@ -1,0 +1,43 @@
+# 参数面板上的中文说明(外壳族)
+#
+# 这个文件不是几何定义的一部分,引擎也不读它。`generator.toml` 的 `[parameters]`
+# 被引擎严格校验(只接受 type/values/labels/codes/min/max/step/digits/unit/default/escape,
+# 多一个字段就整套拒绝),所以面板要显示的「名称、含义」只能放在模板目录里的旁挂文档。
+#
+# 规则:凡是 `generator.toml` 里声明的参数,这里都要有一行 label 和一行 meaning——
+# `server/tests/test_parameter_panel.py` 会检查,少写一个就等于面板上少一列说明。
+
+[labels]
+cavity_length = "内腔长度"
+cavity_width = "内腔宽度"
+cavity_depth = "内腔深度"
+wall_thickness = "壁厚"
+draft_angle = "拔模角"
+boss_diameter = "螺柱外径"
+boss_hole_diameter = "螺柱底孔"
+boss_height = "螺柱高度"
+closure_type = "闭合方式"
+
+[meanings]
+cavity_length = "PCB 或接头能占用的内腔长度;外壳包络 = 内腔 + 两侧壁厚。"
+cavity_width = "PCB 或接头能占用的内腔宽度;同样要加上两侧壁厚才是包络。"
+cavity_depth = "内腔从底面到开口的深度,按元器件的最高点加余量填。"
+wall_thickness = "壳体壁的料厚;拐角处会因内偏移而变薄,是本族最常见的 DFM 问题来源。"
+draft_angle = "拔模面相对开模方向的倾角;低于本部件族的最小拔模阈值就脱不了模。"
+boss_diameter = "PCB 安装螺柱的外径,决定螺柱强度与占位。"
+boss_hole_diameter = "螺柱自攻螺钉的底孔直径,按螺钉规格填。"
+boss_height = "螺柱从内腔底面算起的高度,按 PCB 与底板之间的净空填。"
+closure_type = "上盖与壳体的连接方式:snap 卡扣 / lip 止口 / screw 螺钉。MVP 只记录,不驱动几何。"
+
+# 自然语言里可能出现的其他说法(NL 映射器只认这些词 + 参数名 + label,
+# 不认识的词一律拒绝,不猜)。数组写法避免分隔符约定。
+[aliases]
+cavity_length = ["内腔长", "腔长", "内长"]
+cavity_width = ["内腔宽", "腔宽", "内宽"]
+cavity_depth = ["内腔深", "腔深", "深度"]
+wall_thickness = ["厚度", "料厚", "壁", "加厚", "减薄"]
+draft_angle = ["拔模", "拔模斜度", "脱模角"]
+boss_diameter = ["螺柱直径", "柱径"]
+boss_hole_diameter = ["底孔", "底孔直径", "螺柱孔"]
+boss_height = ["螺柱高", "柱高"]
+closure_type = ["闭合", "连接方式"]

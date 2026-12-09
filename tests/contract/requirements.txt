@@ -1,0 +1,4 @@
+# Test-side dependencies for the engine contract harness.
+# Kept out of the app's own (future) dependency set on purpose: this harness
+# pins the engine's external contract and should be runnable on its own.
+pytest>=9,<10
